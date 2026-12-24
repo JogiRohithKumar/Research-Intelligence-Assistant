@@ -129,7 +129,7 @@ class TargetedQueryPlanner:
     ) -> tuple[str, List[str], str]:
         """Deterministic heuristic generator guaranteed to work without network/LLM."""
         gap_concepts = self._extract_gap_concepts(gap.description)
-        parent_words = [w for w in parent_query.split() if len(w) > 3][:6]
+        parent_words = self.drift_guard.extract_keywords_ordered(parent_query)
 
         # Strategic keyword injection based on gap type
         focus_terms: List[str] = []

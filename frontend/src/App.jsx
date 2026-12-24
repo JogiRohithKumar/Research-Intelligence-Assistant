@@ -48,6 +48,15 @@ export default function App() {
   const [jobStatus, setJobStatus] = useState('idle');
   const [liveLogs, setLiveLogs] = useState([]);
   const streamCleanupRef = useRef(null);
+  const pollingRef = useRef(null);
+  const requestRef = useRef(0);
+  const stopTracking = () => {
+    requestRef.current += 1;
+    if (pollingRef.current) clearTimeout(pollingRef.current);
+    pollingRef.current = null;
+    if (streamCleanupRef.current) streamCleanupRef.current();
+    streamCleanupRef.current = null;
+  };
 
   // Initialize data from sessionStorage for session preservation across refreshes
   const [researchData, setResearchData] = useState(() => {
@@ -77,9 +86,7 @@ export default function App() {
     initAuth();
     return () => {
       isMounted = false;
-      if (streamCleanupRef.current) {
-        streamCleanupRef.current();
-      }
+      stopTracking();
     };
   }, []);
 
@@ -106,39 +113,55 @@ export default function App() {
     } catch (err) {
       console.warn("Logout error:", err);
     } finally {
+      stopTracking();
       setUser(null);
+      setResearchData(null);
+      setLoading(false);
+      setActiveJobId(null);
+      setJobStatus('idle');
+      sessionStorage.removeItem('v2_research_session');
     }
   };
 
-  const pollJobStatus = (jobId, assignedSessionId) => {
-    const interval = setInterval(async () => {
+  const pollJobStatus = (jobId, assignedSessionId, generation) => {
+    const poll = async () => {
+      if (requestRef.current !== generation) return;
       try {
         const statusRes = await getJobStatus(jobId);
+        if (requestRef.current !== generation) return;
         if (statusRes.status === 'COMPLETED') {
-          clearInterval(interval);
+          const sess = await getSession(assignedSessionId);
+          if (requestRef.current !== generation) return;
+          if (!sess?.result_data) throw new Error("Report not yet available");
+          setResearchData(sess.result_data);
+          sessionStorage.setItem('v2_research_session', JSON.stringify(sess.result_data));
           setJobStatus('COMPLETED');
           setLoading(false);
-          const sess = await getSession(assignedSessionId);
-          if (sess?.result_data) {
-            setResearchData(sess.result_data);
-            sessionStorage.setItem('v2_research_session', JSON.stringify(sess.result_data));
-          }
-        } else if (statusRes.status === 'FAILED') {
-          clearInterval(interval);
+          setActiveTab('overview');
+          stopTracking();
+          return;
+        }
+        setJobStatus(statusRes.status);
+        if (['FAILED', 'CANCELLED'].includes(statusRes.status)) {
+          setLoading(false);
+          if (statusRes.status === 'FAILED') setError(statusRes.error_message || "Research job failed.");
+          stopTracking();
+          return;
+        }
+      } catch (err) {
+        if (requestRef.current !== generation) return;
+        if (err.response?.status === 401 || err.response?.status === 403 || err.response?.status === 404) {
+          setError("Unable to retrieve this job. Sign in again or start a new research request.");
           setJobStatus('FAILED');
           setLoading(false);
-          setError(statusRes.error_message || "Research job failed.");
-        } else if (statusRes.status === 'CANCELLED') {
-          clearInterval(interval);
-          setJobStatus('CANCELLED');
-          setLoading(false);
-        } else {
-          setJobStatus(statusRes.status);
+          stopTracking();
+          return;
         }
-      } catch {
-        // Continue polling until terminal status or user cancellation
+        setJobStatus('RECONNECTING');
       }
-    }, 2500);
+      if (requestRef.current === generation) pollingRef.current = setTimeout(poll, 2500);
+    };
+    poll();
   };
 
   const handleSearch = async (queryText, sessionId) => {
@@ -149,6 +172,10 @@ export default function App() {
       return;
     }
 
+    stopTracking();
+    const generation = requestRef.current;
+    setResearchData(null);
+    setActiveJobId(null);
     setLoading(true);
     setError(null);
     setLastQuery(queryText);
@@ -165,6 +192,7 @@ export default function App() {
 
     try {
       const jobRes = await submitResearchJob(queryText, sessionId, idempotencyKey);
+      if (requestRef.current !== generation) return;
       const jobId = jobRes.job_id;
       const assignedSessionId = jobRes.session_id || sessionId;
       setActiveJobId(jobId);
@@ -180,52 +208,20 @@ export default function App() {
         return;
       }
 
-      // Subscribe to real Server-Sent Events stream
-      const cleanup = subscribeJobStream(
-        jobId,
-        async (evt) => {
-          const { type, data } = evt;
-          if (type === 'research_started') {
-            setJobStatus('RUNNING');
-          } else if (type === 'agent_log') {
-            if (data) {
-              setLiveLogs((prev) => [...prev, data.entry || data]);
-            }
-          } else if (type === 'research_completed') {
-            setJobStatus('COMPLETED');
-            setLoading(false);
-            if (cleanup) cleanup();
-            try {
-              const sess = await getSession(assignedSessionId);
-              if (sess?.result_data) {
-                setResearchData(sess.result_data);
-                sessionStorage.setItem('v2_research_session', JSON.stringify(sess.result_data));
-              }
-            } catch {
-              // Retain current state
-            }
-            setActiveTab('overview');
-          } else if (type === 'research_failed') {
-            setJobStatus('FAILED');
-            setLoading(false);
-            if (cleanup) cleanup();
-            setError(data?.error || data?.message || "Research job encountered an error during execution.");
-          } else if (type === 'research_cancelled') {
-            setJobStatus('CANCELLED');
-            setLoading(false);
-            if (cleanup) cleanup();
-          }
-        },
-        (err) => {
-          console.warn("SSE connection interrupted, initiating polling recovery:", err);
-          setJobStatus('RECONNECTING');
-          pollJobStatus(jobId, assignedSessionId);
+      // Poll durable state even if SSE remains connected but misses an event.
+      pollJobStatus(jobId, assignedSessionId, generation);
+      streamCleanupRef.current = subscribeJobStream(jobId, (evt) => {
+        if (requestRef.current !== generation) return;
+        if (evt.type === 'agent_log' && evt.data) {
+          setLiveLogs(prev => [...prev, evt.data.entry || evt.data].slice(-100));
         }
-      );
-
-      streamCleanupRef.current = cleanup;
+      }, () => {
+        // Polling is already running; no additional timers.
+      });
 
     } catch (err) {
+      if (requestRef.current !== generation) return;
+      stopTracking();
       console.error("Research execution failed:", err);
       let errorMsg = "Failed to complete research execution. Ensure the FastAPI backend server is accessible.";
       if (err.response?.status === 401) {
@@ -247,24 +243,20 @@ export default function App() {
   const handleCancel = async () => {
     if (!activeJobId) return;
     try {
-      await cancelResearchJob(activeJobId);
-    } catch (err) {
-      console.warn("Cancellation error:", err);
-    } finally {
-      if (streamCleanupRef.current) {
-        streamCleanupRef.current();
-        streamCleanupRef.current = null;
+      const result = await cancelResearchJob(activeJobId);
+      if (result?.status === 'CANCELLED') {
+        stopTracking();
+        setJobStatus('CANCELLED');
+        setLoading(false);
       }
-      setJobStatus('CANCELLED');
-      setLoading(false);
+    } catch (err) {
+      setError("Cancellation could not be confirmed. Tracking continues.");
     }
   };
 
   const handleReset = () => {
-    if (streamCleanupRef.current) {
-      streamCleanupRef.current();
-      streamCleanupRef.current = null;
-    }
+    stopTracking();
+    setLoading(false);
     setResearchData(null);
     setError(null);
     setSelectedProvenanceEntity(null);

@@ -13,7 +13,7 @@ from app.search.arxiv_provider import ArxivSearchProvider
 from app.search.base import SearchProvider
 from app.search.deduplication import Deduplicator
 from app.search.local_provider import LocalCorpusProvider
-from app.search.query_planner import QueryPlanner
+from app.search.query_planner import QueryPlanner, topical_terms, scope_terms
 from app.search.ranker import QueryRanker
 
 
@@ -47,7 +47,8 @@ class ResearchSearchEngine:
         self,
         query: str,
         plan: Optional[SearchPlan] = None,
-        limit: Optional[int] = None
+        limit: Optional[int] = None,
+        search_query: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Executes complete search and retrieval workflow for a user research query.
@@ -61,6 +62,13 @@ class ResearchSearchEngine:
             plan = self.planner.plan(query)
 
         queries_to_execute = [plan.primary_query]
+        if search_query and search_query != query:
+            original = topical_terms(query)
+            additions = [t for t in topical_terms(search_query) if t not in original]
+            if additions:
+                scope = scope_terms(query)
+                anchored = scope + [t for t in original if t not in scope] + additions[:1]
+                queries_to_execute = [' '.join(anchored)]
         for alt in plan.alternative_queries[:self.settings.MAX_SEARCH_VARIANTS]:
             if alt and alt.lower() not in [q.lower() for q in queries_to_execute]:
                 queries_to_execute.append(alt)
@@ -114,7 +122,8 @@ class ResearchSearchEngine:
         ranked_candidates = self.ranker.rank(deduped_candidates, plan)
 
         # 5. Result Limiting
-        final_papers = ranked_candidates[:final_limit]
+        relevant_candidates = [p for p in ranked_candidates if p.relevance_score > 0]
+        final_papers = relevant_candidates[:final_limit]
         total_latency_ms = int((time.perf_counter() - start_time) * 1000)
 
         # Structured Telemetry
@@ -125,6 +134,7 @@ class ResearchSearchEngine:
             "raw_candidates_count": total_retrieved_raw,
             "duplicates_removed": dedup_count,
             "ranked_count": len(ranked_candidates),
+            "rejected_irrelevant_count": len(ranked_candidates) - len(relevant_candidates),
             "final_selected_count": len(final_papers),
             "provider_telemetry": provider_telemetry,
             "total_latency_ms": total_latency_ms,

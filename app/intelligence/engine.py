@@ -62,30 +62,9 @@ class ResearchIntelligenceEngine:
         cross_analyzer = CrossPaperAnalyzer(evidence_chunks)
         raw_findings = cross_analyzer.analyze_cross_paper(claims, raw_comparisons, raw_contradictions, query)
 
-        # 4. Evidence Strength Assessment
-        strength_evaluator = EvidenceStrengthEvaluator()
-        evidence_strength = strength_evaluator.evaluate_strength(
-            claims=claims,
-            evidence_chunks=evidence_chunks,
-            contradictions=raw_contradictions,
-            findings=raw_findings,
-        )
-
-        # 5. Research Gap Detection
+        # Detect research gaps before auditing all artifacts.
         gap_detector = ResearchGapDetector(evidence_chunks)
         raw_gaps = gap_detector.detect_gaps(raw_comparisons, claims, query)
-
-        # 6. Consensus Synthesis
-        consensus_synthesizer = ConsensusSynthesizer()
-        consensus = consensus_synthesizer.synthesize_consensus(
-            query=query,
-            findings=raw_findings,
-            contradictions=raw_contradictions,
-            comparisons=raw_comparisons,
-            evidence_strength=evidence_strength,
-            gaps=raw_gaps,
-            evidence_chunks=evidence_chunks,
-        )
 
         # 7. Provenance Guard & Audit (Hard filter against hallucinated IDs)
         provenance_guard = ProvenanceGuard(
@@ -105,6 +84,15 @@ class ResearchIntelligenceEngine:
         validated_contradictions: List[ContradictionFinding] = audit_result["contradictions"]
         validated_gaps: List[ResearchGapFinding] = audit_result["gaps"]
         audit_summary: Dict[str, Any] = audit_result["audit_summary"]
+
+        # Only audited artifacts may determine evidence strength and consensus.
+        evidence_strength = EvidenceStrengthEvaluator().evaluate_strength(
+            claims=claims, evidence_chunks=evidence_chunks,
+            contradictions=validated_contradictions, findings=validated_findings)
+        consensus = ConsensusSynthesizer().synthesize_consensus(
+            query=query, findings=validated_findings, contradictions=validated_contradictions,
+            comparisons=validated_comparisons, evidence_strength=evidence_strength,
+            gaps=validated_gaps, evidence_chunks=evidence_chunks)
 
         # Structured Observability Logging
         for f in validated_findings:

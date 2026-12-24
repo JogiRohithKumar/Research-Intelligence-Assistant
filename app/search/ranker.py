@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, List, Optional, Set
 from app.core.logging import logger
 from app.models.domain import NormalizedPaper, SearchPlan
+from app.search.query_planner import topical_terms, scope_terms
 
 # Standard domain-agnostic English stop words
 STOP_WORDS: Set[str] = {
@@ -49,8 +50,8 @@ class QueryRanker:
         Calculates explainable query-dependent relevance score between 0.0 and 1.0,
         and sets paper.ranking_explanation.
         """
-        query_text = plan.primary_query or plan.original_query
-        query_tokens = self._tokenize(query_text)
+        query_text = plan.original_query or plan.primary_query
+        query_tokens = topical_terms(query_text)
 
         # Fallback to normalized query tokens if query_text has few tokens
         if len(query_tokens) < 2 and plan.normalized_query:
@@ -61,8 +62,18 @@ class QueryRanker:
             paper.ranking_explanation = "neutral_relevance: no informative query tokens"
             return 0.5
 
-        title_tokens = set(self._tokenize(paper.title))
-        abstract_tokens = set(self._tokenize(paper.abstract))
+        title_tokens = set(topical_terms(paper.title))
+        abstract_tokens = set(topical_terms(paper.abstract))
+        matched = set(query_tokens) & (title_tokens | abstract_tokens)
+        scope = set(scope_terms(query_text))
+        methods = set(query_tokens) - scope
+        if (not scope.issubset(matched) or
+                (methods and not (matched & methods)) or
+                len(matched) < min(len(query_tokens), 2) or
+                len(matched) / len(query_tokens) < 0.35):
+            paper.relevance_score = 0.0
+            paper.ranking_explanation = 'rejected: insufficient original-query or application-scope overlap'
+            return 0.0
         title_lower = paper.title.lower()
 
         # 1. Exact phrase match in title (high precision signal)

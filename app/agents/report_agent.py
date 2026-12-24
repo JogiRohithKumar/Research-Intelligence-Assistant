@@ -53,7 +53,7 @@ def generate_report(
         report_lines.append(f"{grounded_summary}\n")
     elif summaries:
         report_lines.append(
-            f"This intelligence brief synthesizes findings from **{len(summaries)} peer-reviewed papers** retrieved from scientific literature repositories."
+            f"This intelligence brief synthesizes findings from **{len(summaries)} retrieved papers or preprints** retrieved from scientific literature repositories."
         )
         report_lines.append(f"\n{summaries[0].get('summary', '')}\n")
     else:
@@ -82,7 +82,7 @@ def generate_report(
 
     # 2. Evidence Strength Assessment (Interpretable, zero fake percentages)
     report_lines.append("## Evidence Strength Assessment\n")
-    rating = strength_data.get("rating") or verification.get("evidence_strength", "MODERATE")
+    rating = strength_data.get("rating") or verification.get("evidence_strength", "UNKNOWN")
     if isinstance(rating, str):
         rating = rating.upper()
     rationale = strength_data.get("rationale") or verification.get("strength_rationale", "Based on retrieved candidate literature.")
@@ -93,7 +93,7 @@ def generate_report(
     report_lines.append(f"- **Classification:** **{rating}**")
     report_lines.append(f"- **Assessment Rationale:** {rationale}")
     report_lines.append(f"- **Empirical Consistency:** {consistency}")
-    report_lines.append(f"- **Literature Base:** {paper_cnt} evaluated papers, {chunk_cnt} verified evidence chunks\n")
+    report_lines.append(f"- **Literature Base:** {paper_cnt} evaluated papers, {chunk_cnt} retrieved evidence chunks\n")
 
     # 3. Cross-Paper Findings (Agreements & Disagreements)
     if findings_data:

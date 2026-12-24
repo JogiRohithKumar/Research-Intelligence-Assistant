@@ -57,6 +57,7 @@ class ResearchState(TypedDict):
     # Session & Query Context
     thread_id: str
     query: str
+    search_query: Optional[str]
     retry_count: int
     execution_status: str
 

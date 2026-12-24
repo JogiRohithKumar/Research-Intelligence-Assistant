@@ -91,7 +91,7 @@ def supervisor_node(state: ResearchState) -> Dict[str, Any]:
     # If supervisor proposed an improved modified query, apply it
     modified_query = decision.get("modified_query", "").strip()
     if decision.get("status") == "retry" and modified_query and retry_count < 2:
-        updates["query"] = modified_query
+        updates["search_query"] = modified_query
         updates["retry_count"] = retry_count + 1
         stream_log(f"Supervisor refined query to: '{modified_query}'")
 
@@ -128,7 +128,8 @@ def search_node(state: ResearchState) -> Dict[str, Any]:
     result = safe_execute(
         "Search Engine",
         engine.search,
-        query
+        query,
+        **({"search_query": state["search_query"]} if state.get("search_query") else {})
     )
 
     if not result["success"]:
@@ -198,8 +199,8 @@ def search_router(state: ResearchState) -> str:
     """Terminates graph if no papers could be retrieved."""
     papers = state.get("papers", [])
     if not papers:
-        logger.warning("No papers retrieved; routing to END")
-        return END
+        logger.warning("No relevant papers retrieved; routing to report")
+        return "report" if state.get("execution_status") != "failed" else END
 
     return "rag"
 
@@ -354,7 +355,7 @@ def summary_router(state: ResearchState) -> str:
     """Terminates pipeline if summarization yielded no usable content."""
     summaries = state.get("summaries", [])
     if not summaries:
-        return END
+        return "report"
 
     return "citation"
 
@@ -630,7 +631,7 @@ def targeted_query_node(state: ResearchState) -> Dict[str, Any]:
     })
 
     return {
-        "query": targeted_query.query_text,
+        "search_query": targeted_query.query_text,
         "current_iteration": loop_state.current_iteration,
         "loop_state": loop_state.model_dump(),
         "active_targeted_query": targeted_query.model_dump(),
@@ -651,13 +652,18 @@ def report_node(state: ResearchState) -> Dict[str, Any]:
     query = state.get("query", "")
     summaries = state.get("summaries", [])
     citations = state.get("citations", [])
-    intelligence = state.get("intelligence", {})
+    intelligence = state.get("intelligence") or {}
 
     claims = state.get("claims", [])
     grounded_summary = state.get("grounded_summary", "")
     citation_verification = state.get("citation_verification")
     evidence_registry = state.get("evidence_registry", [])
     loop_state = state.get("loop_state")
+
+    if not state.get("papers"):
+        message = "Insufficient relevant literature was retrieved. No conclusion can be established."
+        return {"report": message, "grounded_summary": message, "execution_status": "completed",
+                "grounding_status": "UNGROUNDED", "sufficiency_evaluation": {"status": "INSUFFICIENT", "rationale": message}}
 
     report = generate_report(
         query=query,

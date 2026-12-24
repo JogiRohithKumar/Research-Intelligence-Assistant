@@ -367,6 +367,7 @@ class TestStage7ProductionEngineering(unittest.TestCase):
                 "new_evidence_count": 4,
                 "sufficiency_status": "SUFFICIENT"
             }],
+            "execution_status": "completed",
             "report": "Mock research report"
         }
 
@@ -405,6 +406,7 @@ class TestStage7ProductionEngineering(unittest.TestCase):
             "claims": [],
             "citations": [],
             "iterations_history": [],
+            "execution_status": "completed",
             "report": "Mock report"
         }
 

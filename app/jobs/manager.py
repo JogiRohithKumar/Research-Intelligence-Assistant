@@ -111,7 +111,7 @@ class JobManager:
                     db.add(session)
             else:
                 query_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()[:8]
-                resolved_session_id = f"thread_{query_hash}_{int(time.time())}"
+                resolved_session_id = f"thread_{query_hash}_{uuid.uuid4().hex[:12]}"
                 session = ResearchSession(
                     id=resolved_session_id,
                     user_id=user.id,
@@ -180,10 +180,11 @@ class JobManager:
                 return self._handle_cancellation(job_id, session_id, db)
 
             # Construct initial state with user-partitioned checkpoint thread_id
-            checkpoint_thread_id = f"usr_{user_id}:sess_{session_id}"
+            checkpoint_thread_id = f"usr_{user_id}:sess_{session_id}:job_{job_id}"
             config = {"configurable": {"thread_id": checkpoint_thread_id}}
             initial_state = {
                 "query": query,
+                "search_query": None,
                 "thread_id": session_id,
                 "retry_count": 0,
                 "execution_status": "in_progress",
@@ -227,6 +228,9 @@ class JobManager:
             # Check if cancelled during execution
             if self._is_cancelled(job_id):
                 return self._handle_cancellation(job_id, session_id, db)
+
+            if result.get("execution_status") != "completed" or not result.get("report"):
+                raise RuntimeError("Research pipeline stopped before producing a report.")
 
             # Execution successful: Persist durable results
             duration = round(time.time() - start_time, 2)
@@ -324,7 +328,7 @@ class JobManager:
                 if job:
                     job.status = "FAILED"
                     job.completed_at = utc_now()
-                    job.error_message = str(err)
+                    job.error_message = "Research execution failed before a complete report was available."
                     job.error_code = "execution_error"
                     job.duration_seconds = duration
 

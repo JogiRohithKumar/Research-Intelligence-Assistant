@@ -6,6 +6,8 @@ and graceful multi-stage validation, sanitization, and retry fallback.
 
 import json
 import re
+from threading import local
+import time
 from typing import Any, Dict, Optional, Type, TypeVar
 from pydantic import BaseModel, ValidationError
 
@@ -19,12 +21,17 @@ from app.core.logging import logger
 T = TypeVar("T", bound=BaseModel)
 
 
+_clients = local()
+
+
 def get_genai_client() -> genai.Client:
     """Instantiate a Google GenAI client from centralized settings."""
     settings = get_settings()
-    if settings.GEMINI_API_KEY:
-        return genai.Client(api_key=settings.GEMINI_API_KEY)
-    return genai.Client()
+    if not settings.GEMINI_API_KEY:
+        raise LLMGenerationError("Gemini API key is not configured")
+    if not getattr(_clients, "client", None):
+        _clients.client = genai.Client(api_key=settings.GEMINI_API_KEY, http_options=types.HttpOptions(timeout=20000))
+    return _clients.client
 
 
 def sanitize_raw_json(text: str) -> str:
@@ -79,7 +86,7 @@ def generate_structured_output(
     prompt: str,
     schema: Type[T],
     system_instruction: Optional[str] = None,
-    max_retries: int = 2,
+    max_retries: int = 1,
     model: Optional[str] = None,
 ) -> T:
     """
@@ -153,7 +160,7 @@ def generate_structured_output(
             logger.error(f"LLM API invocation error on attempt {attempt + 1}: {e}")
             last_error = e
             err_msg = str(e)
-            if "RESOURCE_EXHAUSTED" in err_msg or "429" in err_msg:
+            if getattr(e, "code", None) in {400, 401, 403, 404, 429} or "RESOURCE_EXHAUSTED" in err_msg:
                 break
 
     raise LLMValidationError(

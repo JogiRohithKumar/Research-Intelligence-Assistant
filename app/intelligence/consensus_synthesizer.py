@@ -79,29 +79,18 @@ class ConsensusSynthesizer:
                 supporting_evidence_ids=all_eids[:5],
             )
 
-        # 3. Handle LIMITED, MODERATE, or STRONG evidence
-        consensus_status = "ESTABLISHED" if evidence_strength.rating == EvidenceStrengthRating.STRONG else "EMERGING"
-
-        try:
-            return self._llm_synthesize(
-                query=query,
-                findings=findings,
-                contradictions=contradictions,
-                comparisons=comparisons,
-                evidence_strength=evidence_strength,
-                consensus_status=consensus_status,
-                all_eids=all_eids,
-            )
-        except Exception as e:
-            logger.info(f"LLM consensus synthesis fallback: {e}")
-            return self._heuristic_synthesize(
-                query=query,
-                findings=findings,
-                contradictions=contradictions,
-                evidence_strength=evidence_strength,
-                consensus_status=consensus_status,
-                all_eids=all_eids,
-            )
+        # Use audited finding text directly. Never attach arbitrary evidence IDs.
+        supported = [f for f in findings if f.support_status.value == "SUPPORTED" and
+                     f.evidence_ids and all(eid in all_eids for eid in f.evidence_ids)]
+        if not supported:
+            return ConsensusSynthesis(consensus_status="INSUFFICIENT_EVIDENCE",
+                synthesis_statement="No audited finding establishes a collective answer.",
+                divergent_points=[], evidence_strength=evidence_strength, supporting_evidence_ids=[])
+        return ConsensusSynthesis(consensus_status="EMERGING",
+            synthesis_statement=" ".join(f.finding_text for f in supported),
+            divergent_points=[c.topic for c in contradictions],
+            evidence_strength=evidence_strength,
+            supporting_evidence_ids=list(dict.fromkeys(e for f in supported for e in f.evidence_ids)))
 
     def _llm_synthesize(
         self,

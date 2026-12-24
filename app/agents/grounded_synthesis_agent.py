@@ -111,23 +111,16 @@ Instructions:
     except Exception as e:
         logger.warning(f"Structured claim generation failed ({e}); constructing deterministic claims from evidence")
 
-    # Deterministic fallback if LLM was unavailable or produced 0 claims
+    # An unavailable model is not evidence of a factual answer.
     if not raw_claims:
-        chunks = registry.all_chunks()[:5]
-        for idx, chunk in enumerate(chunks, 1):
-            claim_id = f"C{idx:03d}"
-            # Extract first sentence as factual finding
-            first_sentence = chunk.text.split(". ")[0].strip() + "."
-            raw_claims.append(
-                ResearchClaim(
-                    claim_id=claim_id,
-                    claim_text=f"Evidence from {chunk.title}: {first_sentence}",
-                    claim_type=ClaimType.EMPIRICAL_FINDING,
-                    evidence_ids=[chunk.evidence_id],
-                    exact_quotes=[]
-                )
-            )
-        grounded_summary = f"Synthesized findings from {len(chunks)} verified evidence excerpts addressing '{query}'."
+        return {
+            "claims": [], "supported_claims": [],
+            "grounded_summary": "No supported answer could be synthesized from the retrieved evidence.",
+            "verification": CitationVerificationResult(
+                grounding_status="UNGROUNDED", notes=["No claims were generated."]
+            ).model_dump(),
+            "insufficient_evidence_aspects": [query],
+        }
 
     # Verify all claims, citations, and quote integrity
     verifier = CitationVerifier()
@@ -144,7 +137,7 @@ Instructions:
     return {
         "claims": [c.model_dump() for c in raw_claims],
         "supported_claims": [c.model_dump() for c in valid_claims],
-        "grounded_summary": grounded_summary,
+        "grounded_summary": " ".join(c.claim_text for c in valid_claims if c.support_status == ClaimSupportStatus.SUPPORTED) or "Insufficient verified support for the research question.",
         "verification": verification_result.model_dump(),
         "insufficient_evidence_aspects": insufficient_aspects,
     }

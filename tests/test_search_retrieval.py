@@ -69,6 +69,17 @@ class TestSearchAndRetrievalEngine(unittest.TestCase):
         self.assertTrue(len(plan.key_concepts) >= 2)
         self.assertLessEqual(len(plan.alternative_queries), self.settings.MAX_SEARCH_VARIANTS)
 
+    def test_original_scope_preserved_and_off_topic_papers_rejected(self):
+        query = "What evidence supports the effectiveness of transformer architectures over recurrent neural networks in machine translation?"
+        plan = self.planner.plan(query)
+        self.assertIn("machine translation", plan.primary_query)
+        relevant = NormalizedPaper(id="relevant", paper_id="relevant",
+            title="Transformer machine translation", abstract="Compared with recurrent neural networks.")
+        wrong = NormalizedPaper(id="wrong", paper_id="wrong",
+            title="Vision transformer kidney stone imaging", abstract="Transformer architecture for imaging.")
+        self.assertGreater(self.ranker.calculate_score(relevant, plan), 0)
+        self.assertEqual(self.ranker.calculate_score(wrong, plan), 0)
+
     def test_complex_query_planning(self):
         """Verify QueryPlanner handles complex queries with punctuation and symbols."""
         query = "How does (GPT-4 / Claude-3) multi-agent consensus affect hallucination rates?!"
