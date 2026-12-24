@@ -18,12 +18,7 @@ from app.models.domain import (
 from app.loop.drift_guard import QueryDriftGuard
 from app.utils.safe_execute import safe_execute
 
-try:
-    from google.genai import types
-    from app.services.llm_service import get_gemini_client
-except ImportError:
-    types = None
-    get_gemini_client = None
+from app.services.llm_service import generate_structured_output
 
 
 class LLMTargetedQueryProposal(BaseModel):
@@ -159,9 +154,6 @@ class TargetedQueryPlanner:
         strategy: str
     ) -> Optional[LLMTargetedQueryProposal]:
         """Generates targeted query using Gemini structured output with safe execution."""
-        if not get_gemini_client or not types:
-            return None
-
         prompt = f"""You are the Targeted Query Planner for an academic research loop.
 Current Original Query: "{parent_query}"
 Identified Research Gap:
@@ -179,17 +171,7 @@ Requirements:
 """
 
         def _call_gemini():
-            client = get_gemini_client()
-            response = client.models.generate_content(
-                model=self.settings.GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=LLMTargetedQueryProposal,
-                    temperature=0.2,
-                )
-            )
-            return LLMTargetedQueryProposal.model_validate_json(response.text)
+            return generate_structured_output(prompt=prompt, schema=LLMTargetedQueryProposal, max_retries=0)
 
         result = safe_execute("Targeted Query Planner", _call_gemini)
         if result["success"] and result["result"]:

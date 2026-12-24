@@ -78,6 +78,13 @@ class ProvenanceGuard:
             if cid not in self.claims_by_id:
                 return False, f"Finding '{finding.finding_id}' references non-existent claim ID: '{cid}'"
 
+        if finding.claim_ids:
+            linked = [self.claims_by_id[cid] for cid in finding.claim_ids]
+            if any(c.support_status != ClaimSupportStatus.SUPPORTED for c in linked):
+                return False, "Finding cites an unsupported claim."
+            if not set(finding.evidence_ids).issubset({e for c in linked for e in c.evidence_ids}):
+                return False, "Finding cites evidence outside the referenced claims."
+
         # 3. Check paper IDs
         # Auto-populate or verify paper IDs from evidence chunks
         evidence_paper_ids = {
@@ -87,7 +94,7 @@ class ProvenanceGuard:
             finding.paper_ids = sorted(list(evidence_paper_ids))
         else:
             for pid in finding.paper_ids:
-                if pid not in self.valid_paper_ids and pid not in evidence_paper_ids:
+                if pid not in evidence_paper_ids:
                     return False, f"Finding '{finding.finding_id}' references unknown paper ID: '{pid}'"
 
         return True, "Provenance verified"
@@ -103,6 +110,8 @@ class ProvenanceGuard:
         if invalid_eids:
             return False, f"Comparison references non-existent evidence IDs: {invalid_eids}"
 
+        if any(self.evidence_by_id[e].paper_id != comparison.paper_id for e in comparison.evidence_ids):
+            return False, "Comparison cites another paper's evidence."
         return True, "Provenance verified"
 
     def verify_contradiction(self, contradiction: ContradictionFinding) -> Tuple[bool, str]:
@@ -121,6 +130,9 @@ class ProvenanceGuard:
         if invalid_eids:
             return False, f"Contradiction references non-existent evidence IDs: {invalid_eids}"
 
+        cited_papers = {self.evidence_by_id[e].paper_id for e in contradiction.evidence_ids}
+        if contradiction.paper_a_id == contradiction.paper_b_id or not {contradiction.paper_a_id, contradiction.paper_b_id}.issubset(cited_papers):
+            return False, "Contrasting findings require evidence from both distinct papers."
         return True, "Provenance verified"
 
     def verify_gap(self, gap: ResearchGapFinding) -> Tuple[bool, str]:

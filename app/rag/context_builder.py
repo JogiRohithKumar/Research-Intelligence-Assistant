@@ -37,6 +37,12 @@ class EvidenceContextBuilder:
         # Approximate 1 token ~= 4 characters
         char_cap = token_cap * 4
 
+        # Round-robin paper groups so longer or highly-ranked papers cannot
+        # monopolize the context budget. Ranking within each source is preserved.
+        by_paper = {}
+        for c in chunks:
+            by_paper.setdefault(c.paper_id, []).append(c)
+        chunks = [group[i] for i in range(max(map(len, by_paper.values()))) for group in by_paper.values() if i < len(group)]
         blocks: List[str] = []
         current_char_count = 0
 
@@ -56,8 +62,8 @@ class EvidenceContextBuilder:
                 f"----------------------------------------"
             )
 
-            if current_char_count + len(block) > char_cap and blocks:
-                break
+            if current_char_count + len(block) + 2 > char_cap:
+                continue
 
             blocks.append(block)
             current_char_count += len(block)

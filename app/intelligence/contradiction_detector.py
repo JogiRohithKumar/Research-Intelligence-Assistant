@@ -61,12 +61,21 @@ class ContradictionDetector:
         """
         # Collect papers with claims
         paper_ids = list({c.paper_id for c in self.evidence_by_id.values() if c.paper_id})
-        if len(paper_ids) < 2 and len(claims) < 2:
+        claims = [c for c in claims if c.support_status == ClaimSupportStatus.SUPPORTED
+                  and c.evidence_ids and all(e in self.evidence_by_id for e in c.evidence_ids)]
+        if len(paper_ids) < 2 or len(claims) < 2:
             return []
 
         # First, attempt structured LLM analysis
         try:
-            return self._llm_detect_contradictions(claims, comparisons)
+            # Keep deterministic contrast candidates even if the model omits them.
+            llm = self._llm_detect_contradictions(claims, comparisons)
+            fallback = self._heuristic_detect_contradictions(claims, comparisons)
+            pairs = {frozenset((c.paper_a_id, c.paper_b_id)) for c in llm}
+            combined = llm + [c for c in fallback if frozenset((c.paper_a_id, c.paper_b_id)) not in pairs]
+            for i, c in enumerate(combined, 1):
+                c.contradiction_id = f"CT{i:03d}"
+            return combined
         except Exception as e:
             logger.info(f"LLM contradiction analysis fallback: {e}")
             return self._heuristic_detect_contradictions(claims, comparisons)
@@ -101,7 +110,7 @@ CRITICAL INSTRUCTIONS:
 1. DO NOT CONFUSE DIFFERENCE WITH CONTRADICTION.
    - If Paper A evaluates Model X on Dataset 1, and Paper B evaluates Model Y on Dataset 2, different results are NOT a contradiction.
    - If outcomes differ because of differing populations, datasets, metrics, or baselines, classify as 'METHODOLOGY_DEPENDENT' or 'NOT_A_CONTRADICTION' and set is_genuine_contradiction=False.
-2. ONLY classify as a genuine contradiction (is_genuine_contradiction=True) with 'DIRECT_RESULT_CONFLICT' or 'DIRECTIONAL_CONFLICT' when two papers evaluate the SAME condition, intervention, or proposition and reach incompatible findings (e.g., Paper A finds improvement while Paper B finds deterioration or no effect under comparable conditions).
+2. Copy claim_a and claim_b exactly from the supplied claims. Every contrast requires both cited papers. Distinguish counterexamples to a universal proposition from genuine conflicts on the same metric/task. ONLY classify as a genuine contradiction (is_genuine_contradiction=True) with 'DIRECT_RESULT_CONFLICT' or 'DIRECTIONAL_CONFLICT' when two papers evaluate the SAME condition, intervention, or proposition and reach incompatible findings (e.g., Paper A finds improvement while Paper B finds deterioration or no effect under comparable conditions).
 3. Every explanation in possible_explanations MUST be grounded in the provided text. If the evidence does not provide a reason, you MUST return ["UNKNOWN"]. Never fabricate reasons.
 4. cited_evidence_ids MUST only contain valid evidence IDs present in the text ([E001], etc.).
 
@@ -123,18 +132,24 @@ Evidence Excerpts:
 
         findings: List[ContradictionFinding] = []
         for i, item in enumerate(response.contradictions, 1):
-            # Verify evidence IDs
-            valid_eids = [eid for eid in item.cited_evidence_ids if eid in self.evidence_by_id]
-            if not valid_eids:
-                # Find evidence IDs from claims if possible
-                for c in claims:
-                    if c.claim_text == item.claim_a or c.claim_text == item.claim_b:
-                        valid_eids.extend([e for e in c.evidence_ids if e in self.evidence_by_id])
-            if not valid_eids and list(self.evidence_by_id.keys()):
-                valid_eids = list(self.evidence_by_id.keys())[:2]
-
-            explanations = item.possible_explanations or ["UNKNOWN"]
-
+            a = next((c for c in claims if c.claim_text == item.claim_a and item.paper_a_id in c.source_paper_ids), None)
+            b = next((c for c in claims if c.claim_text == item.claim_b and item.paper_b_id in c.source_paper_ids), None)
+            if not a or not b or item.paper_a_id == item.paper_b_id or item.contradiction_type == ContradictionType.NOT_A_CONTRADICTION:
+                continue
+            valid_eids = list(dict.fromkeys(a.evidence_ids + b.evidence_ids))
+            cited_papers = {self.evidence_by_id[e].paper_id for e in valid_eids}
+            if not {item.paper_a_id, item.paper_b_id}.issubset(cited_papers):
+                continue
+            # Never promote a direct contradiction from an LLM assertion alone.
+            ca = next((c for c in comparisons if c.paper_id == item.paper_a_id), None)
+            cb = next((c for c in comparisons if c.paper_id == item.paper_b_id), None)
+            comparable = bool(ca and cb and all(
+                getattr(ca, k) and getattr(cb, k) and getattr(ca, k).casefold() == getattr(cb, k).casefold()
+                for k in ("dataset", "intervention_or_method", "metrics", "evaluation_method")
+            ))
+            genuine = bool(item.is_genuine_contradiction and comparable)
+            ctype = item.contradiction_type if genuine else ContradictionType.CONTEXT_DEPENDENT
+            explanations = ["Comparable conditions not independently established."] if not genuine else ["Matching reported methodology; verify full experimental conditions."]
             findings.append(
                 ContradictionFinding(
                     contradiction_id=f"CT{i:03d}",
@@ -144,9 +159,9 @@ Evidence Excerpts:
                     claim_a=item.claim_a,
                     claim_b=item.claim_b,
                     evidence_ids=valid_eids,
-                    contradiction_type=item.contradiction_type,
+                    contradiction_type=ctype,
                     possible_explanations=explanations,
-                    is_genuine_contradiction=item.is_genuine_contradiction,
+                    is_genuine_contradiction=genuine,
                     support_status=ClaimSupportStatus.SUPPORTED,
                 )
             )
@@ -164,108 +179,63 @@ Evidence Excerpts:
         and checks if datasets/methods differ.
         """
         findings: List[ContradictionFinding] = []
-        comparisons_by_paper = {c.paper_id: c for c in comparisons}
+        by_paper = {c.paper_id: c for c in comparisons}
+        seen = set()
 
-        # Polarity keywords
-        positive_keywords = {"improve", "improves", "improved", "outperform", "outperformed", "increase", "increased", "increases", "higher", "superior", "enhances", "effective"}
-        negative_keywords = {"no improvement", "fails", "failed", "degrade", "degraded", "decrease", "decreased", "decreases", "lower", "inferior", "ineffective", "no significant", "not associated", "no association", "no effect"}
+        def direction(t):
+            t = t.lower()
+            # Recognize orientation, not just the presence of "outperform".
+            if re.search(r"\b(?:larger|bigger)\b.{0,90}\b(?:not necessarily|do not|does not|fail to)\b.{0,40}\b(?:outperform|improve)", t):
+                return -1
+            if re.search(r"\bsmaller\b.{0,140}\b(?:outperform|match|surpass)", t) or re.search(r"\b(?:4b|3b|2b|1b)\b.{0,100}\boutperform", t):
+                return -1
+            if re.search(r"\blarger\b.{0,100}\b(?:outperform|surpass|better than)\b", t):
+                return 1
+            if re.search(r"\b(?:fails? to|degrades?|no improvement|no significant|no effect)\b", t):
+                return -1
+            if re.search(r"\b(?:improves?|improved|enhances?|outperforms?)\b", t):
+                return 1
+            return 0
 
-        # Compare pairs of claims from different papers
-        for i in range(len(claims)):
-            for j in range(i + 1, len(claims)):
-                c1 = claims[i]
-                c2 = claims[j]
-
-                # Ensure from distinct papers
-                p1_ids = set(c1.source_paper_ids)
-                p2_ids = set(c2.source_paper_ids)
-                if not p1_ids or not p2_ids or p1_ids == p2_ids:
+        for i, a in enumerate(claims):
+            for b in claims[i+1:]:
+                if a.support_status != ClaimSupportStatus.SUPPORTED or b.support_status != ClaimSupportStatus.SUPPORTED:
                     continue
-
-                p1_id = next(iter(p1_ids))
-                p2_id = next(iter(p2_ids))
-
-                text1 = c1.claim_text.lower()
-                text2 = c2.claim_text.lower()
-
-                # Check polarities
-                has_pos1 = any(kw in text1 for kw in positive_keywords)
-                has_neg1 = any(kw in text1 for kw in negative_keywords)
-                has_pos2 = any(kw in text2 for kw in positive_keywords)
-                has_neg2 = any(kw in text2 for kw in negative_keywords)
-
-                is_opposite_polarity = (has_pos1 and has_neg2) or (has_neg1 and has_pos2)
-
-                # Check if datasets/methods differ between paper comparisons
-                comp1 = comparisons_by_paper.get(p1_id)
-                comp2 = comparisons_by_paper.get(p2_id)
-
-                different_datasets = False
-                different_methods = False
-                if comp1 and comp2:
-                    if comp1.dataset and comp2.dataset and comp1.dataset.lower() != comp2.dataset.lower():
-                        different_datasets = True
-                    if comp1.intervention_or_method and comp2.intervention_or_method and comp1.intervention_or_method.lower() != comp2.intervention_or_method.lower():
-                        different_methods = True
-
-                shared_eids = [eid for eid in (c1.evidence_ids + c2.evidence_ids) if eid in self.evidence_by_id]
-                if not shared_eids:
-                    shared_eids = list(self.evidence_by_id.keys())[:2]
-
-                if is_opposite_polarity:
-                    if different_datasets:
-                        # NOT a genuine contradiction: dataset difference!
-                        findings.append(
-                            ContradictionFinding(
-                                contradiction_id=f"CT{len(findings)+1:03d}",
-                                topic="Discrepancy across datasets",
-                                paper_a_id=p1_id,
-                                paper_b_id=p2_id,
-                                claim_a=c1.claim_text,
-                                claim_b=c2.claim_text,
-                                evidence_ids=shared_eids,
-                                contradiction_type=ContradictionType.METHODOLOGY_DEPENDENT,
-                                possible_explanations=[
-                                    f"Studies evaluated on different datasets: '{comp1.dataset}' vs '{comp2.dataset}'"
-                                ],
-                                is_genuine_contradiction=False,
-                                support_status=ClaimSupportStatus.SUPPORTED,
-                            )
-                        )
-                    elif different_methods:
-                        findings.append(
-                            ContradictionFinding(
-                                contradiction_id=f"CT{len(findings)+1:03d}",
-                                topic="Methodology-dependent outcome",
-                                paper_a_id=p1_id,
-                                paper_b_id=p2_id,
-                                claim_a=c1.claim_text,
-                                claim_b=c2.claim_text,
-                                evidence_ids=shared_eids,
-                                contradiction_type=ContradictionType.METHODOLOGY_DEPENDENT,
-                                possible_explanations=[
-                                    f"Different evaluated methods: '{comp1.intervention_or_method}' vs '{comp2.intervention_or_method}'"
-                                ],
-                                is_genuine_contradiction=False,
-                                support_status=ClaimSupportStatus.SUPPORTED,
-                            )
-                        )
-                    else:
-                        # Genuine directional or direct contradiction
-                        findings.append(
-                            ContradictionFinding(
-                                contradiction_id=f"CT{len(findings)+1:03d}",
-                                topic="Direct outcome conflict under comparable settings",
-                                paper_a_id=p1_id,
-                                paper_b_id=p2_id,
-                                claim_a=c1.claim_text,
-                                claim_b=c2.claim_text,
-                                evidence_ids=shared_eids,
-                                contradiction_type=ContradictionType.DIRECT_RESULT_CONFLICT,
-                                possible_explanations=["UNKNOWN"],
-                                is_genuine_contradiction=True,
-                                support_status=ClaimSupportStatus.SUPPORTED,
-                            )
-                        )
-
+                if len(a.source_paper_ids) != 1 or len(b.source_paper_ids) != 1:
+                    continue
+                pa, pb = a.source_paper_ids[0], b.source_paper_ids[0]
+                pair = frozenset((pa, pb))
+                if pa == pb or pair in seen:
+                    continue
+                da, db = direction(a.claim_text), direction(b.claim_text)
+                if not da or not db or da == db:
+                    continue
+                ca, cb = by_paper.get(pa), by_paper.get(pb)
+                # Require a shared comparison topic or an explicitly shared method.
+                size_topic = all(re.search(r"\b(?:larger|smaller|\d+b)\b", c.claim_text, re.I) for c in (a, b))
+                same_method = bool(ca and cb and ca.intervention_or_method and cb.intervention_or_method
+                                   and ca.intervention_or_method.casefold() == cb.intervention_or_method.casefold())
+                different_setting = bool(ca and cb and any(
+                    getattr(ca, k) and getattr(cb, k) and getattr(ca, k).casefold() != getattr(cb, k).casefold()
+                    for k in ("dataset", "intervention_or_method", "evaluation_method")
+                ))
+                if not size_topic and not same_method:
+                    continue
+                eids = list(dict.fromkeys(a.evidence_ids + b.evidence_ids))
+                if not eids or any(e not in self.evidence_by_id for e in eids):
+                    continue
+                if not {pa, pb}.issubset({self.evidence_by_id[e].paper_id for e in eids}):
+                    continue
+                seen.add(pair)
+                findings.append(ContradictionFinding(
+                    contradiction_id=f"CT{len(findings)+1:03d}",
+                    topic="Contrasting study outcomes" if not size_topic else "Contrasting model-size findings",
+                    paper_a_id=pa, paper_b_id=pb, claim_a=a.claim_text, claim_b=b.claim_text,
+                    evidence_ids=eids,
+                    contradiction_type=ContradictionType.METHODOLOGY_DEPENDENT if different_setting else ContradictionType.CONTEXT_DEPENDENT,
+                    possible_explanations=["Reported settings differ; the cause of the difference is not established."
+                                            if different_setting else "Comparable experimental conditions are not established."],
+                    is_genuine_contradiction=False,
+                    support_status=ClaimSupportStatus.SUPPORTED,
+                ))
         return findings

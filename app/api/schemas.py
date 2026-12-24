@@ -5,7 +5,7 @@ Includes strict input validation limits against resource exhaustion attacks and 
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field
 
 
 # -------------------------------------------------------------
@@ -84,6 +84,20 @@ class ResearchJobResponse(BaseModel):
     created_at: datetime
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+
+    @computed_field
+    @property
+    def queue_seconds(self) -> Optional[float]:
+        if self.started_at is None:
+            return None
+        return round(max(0.0, (self.started_at - self.created_at).total_seconds()), 3)
+
+    @computed_field
+    @property
+    def end_to_end_seconds(self) -> Optional[float]:
+        if self.completed_at is None:
+            return None
+        return round(max(0.0, (self.completed_at - self.created_at).total_seconds()), 3)
 
 
 class JobCancelResponse(BaseModel):

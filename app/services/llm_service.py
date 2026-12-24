@@ -7,6 +7,8 @@ and graceful multi-stage validation, sanitization, and retry fallback.
 import json
 import re
 from threading import local, Lock
+from contextvars import ContextVar
+from contextlib import contextmanager
 import time
 from typing import Any, Dict, Optional, Type, TypeVar
 from pydantic import BaseModel, ValidationError
@@ -17,6 +19,7 @@ from google.genai import types
 from app.core.config import get_settings
 from app.core.exceptions import LLMGenerationError, LLMValidationError
 from app.core.logging import logger
+from app.core.metrics import metrics
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -24,6 +27,27 @@ T = TypeVar("T", bound=BaseModel)
 _clients = local()
 _circuit_lock = Lock()
 _cooldowns = {}
+_job_budget = ContextVar("llm_job_budget", default=None)
+
+
+@contextmanager
+def research_provider_budget(max_calls: int, timeout_seconds: float):
+    budget = {"remaining": max_calls, "deadline": time.monotonic() + timeout_seconds, "lock": Lock()}
+    token = _job_budget.set(budget)
+    try:
+        yield
+    finally:
+        _job_budget.reset(token)
+
+
+def _consume_budget():
+    budget = _job_budget.get()
+    if budget is None:
+        return
+    with budget["lock"]:
+        if budget["remaining"] <= 0 or time.monotonic() >= budget["deadline"]:
+            raise LLMGenerationError("Research provider budget exhausted.")
+        budget["remaining"] -= 1
 
 
 def _check_circuit(model):
@@ -40,8 +64,11 @@ def _record_provider_failure(model, err):
         delay = 60
     elif code in {"401", "403", "404"}:
         delay = 300
+    elif code in {"500", "502", "503", "504"} or "timeout" in type(err).__name__.lower():
+        delay = 20
     else:
         return False
+    metrics.record_provider_failure("gemini", code or type(err).__name__)
     with _circuit_lock:
         _cooldowns[model] = max(_cooldowns.get(model, 0), time.monotonic() + delay)
     return True
@@ -136,6 +163,7 @@ def generate_structured_output(
             if system_instruction:
                 config.system_instruction = system_instruction
 
+            _consume_budget()
             response = client.models.generate_content(
                 model=target_model,
                 contents=current_prompt,
@@ -184,7 +212,7 @@ def generate_structured_output(
         except Exception as e:
             logger.error("LLM API invocation failed on attempt %s (%s, HTTP=%s)", attempt + 1, type(e).__name__, str(getattr(e, "code", "unknown"))[:12])
             last_error = e
-            if _record_provider_failure(target_model, e) or str(getattr(e, "code", "")) == "400":
+            if isinstance(e, LLMGenerationError) or _record_provider_failure(target_model, e) or str(getattr(e, "code", "")) == "400":
                 break
             if attempt < max_retries:
                 time.sleep(1.0)
@@ -213,6 +241,7 @@ def generate_text(
         config.system_instruction = system_instruction
 
     try:
+        _consume_budget()
         response = client.models.generate_content(
             model=target_model,
             contents=prompt,

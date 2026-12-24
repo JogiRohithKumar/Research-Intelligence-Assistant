@@ -129,7 +129,7 @@ def search_node(state: ResearchState) -> Dict[str, Any]:
         "Search Engine",
         engine.search,
         query,
-        **({"search_query": state["search_query"]} if state.get("search_query") else {})
+        **({"search_query": state["search_query"], "exclude_paper_ids": [str(p.get("paper_id") or p.get("id")) for p in existing_papers]} if state.get("search_query") and current_iteration > 1 else ({"search_query": state["search_query"]} if state.get("search_query") else {}))
     )
 
     if not result["success"]:
@@ -171,7 +171,7 @@ def search_node(state: ResearchState) -> Dict[str, Any]:
     # Deduplicate against existing papers
     existing_pids = {str(p.get("paper_id") or p.get("id")) for p in existing_papers if (p.get("paper_id") or p.get("id"))}
     new_unique = [p for p in new_candidate_papers if str(p.get("paper_id") or p.get("id")) not in existing_pids]
-    cumulative_papers = existing_papers + new_unique if existing_papers else new_candidate_papers
+    cumulative_papers = (existing_papers + new_unique if existing_papers else new_candidate_papers)[:get_settings().MAX_CUMULATIVE_PAPERS]
 
     stream_log(f"Search Engine Completed: Retrieved {len(new_candidate_papers)} papers ({len(new_unique)} new unique, cumulative={len(cumulative_papers)})")
     emit_lifecycle_event("search_completed", {
@@ -307,11 +307,13 @@ def summary_node(state: ResearchState) -> Dict[str, Any]:
     synthesis_output = synthesis_res["result"] if synthesis_res["success"] and synthesis_res["result"] else {}
     claims = synthesis_output.get("claims", [])
     grounded_summary = synthesis_output.get("grounded_summary", "")
+    insufficient_aspects = synthesis_output.get("insufficient_evidence_aspects", [])
     verification_data = synthesis_output.get("verification", {})
     grounding_status = verification_data.get("grounding_status", "UNGROUNDED")
     if prior_supported and not any(c.get("support_status") == "SUPPORTED" for c in claims):
         claims = prior_claims
         grounded_summary = state.get("grounded_summary", "")
+        insufficient_aspects = state.get("insufficient_evidence_aspects", [])
         verification_data = state.get("citation_verification") or {}
         grounding_status = state.get("grounding_status", "PARTIAL")
         logger.info("Retained earlier supported claims; refinement added no supported findings.")
@@ -329,6 +331,7 @@ def summary_node(state: ResearchState) -> Dict[str, Any]:
     updates: Dict[str, Any] = {
         "claims": claims,
         "grounded_summary": grounded_summary,
+        "insufficient_evidence_aspects": insufficient_aspects,
         "citation_verification": verification_data,
         "grounding_status": grounding_status,
         "summaries": summaries,
@@ -446,6 +449,19 @@ def intelligence_node(state: ResearchState) -> Dict[str, Any]:
         }
 
     intelligence = result["result"] or {}
+    # Carry unresolved question facets forward rather than reporting a false
+    # answer to every facet. Missing evidence is not a positive factual claim.
+    unresolved = [a.strip()[:300] for a in state.get("insufficient_evidence_aspects", []) if isinstance(a, str) and a.strip()][:6]
+    if unresolved:
+        gaps = intelligence.setdefault("gaps", [])
+        for i, aspect in enumerate(unresolved, 1):
+            gaps.append({"gap_id": f"QG{i:03d}", "category": "EVIDENCE_GAP",
+                         "description": f"Within the retrieved literature, this aspect remains unresolved: {aspect}",
+                         "affected_papers": [], "supporting_evidence_ids": [],
+                         "reasoning": "The claim synthesis did not establish support for this question facet."})
+        consensus = intelligence.get("consensus")
+        if consensus:
+            consensus["synthesis_statement"] += " Unresolved question aspects: " + "; ".join(unresolved)
     stream_log("Research Intelligence Completed")
     emit_lifecycle_event("intelligence", {
         "findings_count": len(intelligence.get("findings", [])),

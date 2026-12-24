@@ -246,11 +246,14 @@ VERIFICATION RULES:
                 )
 
         # C. Check for quantitative metric hallucination
-        claim_numbers = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", claim_text))
-        evidence_numbers = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", combined_evidence))
+        number_pattern = r"(?<![\w.])\d+(?:,\d{3})*(?:\.\d+)?(?:\s*%|\s*[x×])?(?!\w|\.\d)"
+        def numbers(t):
+            return {re.sub(r"[\s,]", "", n).replace("×", "x") for n in re.findall(number_pattern, t)}
+        claim_numbers = numbers(claim_text)
+        evidence_numbers = numbers(combined_evidence)
 
         # Filter out trivial numbers
-        missing_numbers = {n for n in (claim_numbers - evidence_numbers) if n not in {"1", "2", "3", "001", "002"}}
+        missing_numbers = claim_numbers - evidence_numbers
 
         coverage = self._token_coverage(claim_text, combined_evidence)
 
@@ -270,6 +273,15 @@ VERIFICATION RULES:
                 verdict=SupportVerdict.UNSUPPORTED,
                 supporting_evidence_ids=[],
                 explanation=f"Evidence text is irrelevant to claim concepts (content coverage {coverage:.1%})."
+            )
+
+        # An explicit negation of a shared predicate is not positive support.
+        negated = re.compile(r"\b(?:not|never|no|cannot|fails? to|failed to)\s+(?:\w+\s+){0,3}(?:outperform\w*|improv\w*|reduc\w*|increas\w*|decreas\w*|guarantee\w*)\b", re.I)
+        if negated.search(combined_evidence) and not negated.search(claim_text):
+            return EvidenceSupportResult(
+                claim_id=claim.claim_id, verdict=SupportVerdict.PARTIALLY_SUPPORTED,
+                supporting_evidence_ids=chunk_eids,
+                explanation="Cited evidence contains a negated outcome; positive paraphrase requires further verification."
             )
 
         # D. Check for unsubstantiated superlatives / extreme scope

@@ -149,12 +149,12 @@ class ResearchIntelligenceEngine:
         # Serialized collections for state & API
         return {
             "report_model": report_model,
-            "findings": [f.model_dump() for f in validated_findings],
-            "comparisons": [c.model_dump() for c in validated_comparisons],
-            "contradictions": [c.model_dump() for c in validated_contradictions],
-            "gaps": [g.model_dump() for g in validated_gaps],
-            "consensus": consensus.model_dump(),
-            "evidence_strength": evidence_strength.model_dump(),
+            "findings": [f.model_dump(mode="json") for f in validated_findings],
+            "comparisons": [c.model_dump(mode="json") for c in validated_comparisons],
+            "contradictions": [c.model_dump(mode="json") for c in validated_contradictions],
+            "gaps": [g.model_dump(mode="json") for g in validated_gaps],
+            "consensus": consensus.model_dump(mode="json"),
+            "evidence_strength": evidence_strength.model_dump(mode="json"),
             "provenance_audit": audit_summary,
             # Legacy compatibility mappings
             "verification": legacy_verification,

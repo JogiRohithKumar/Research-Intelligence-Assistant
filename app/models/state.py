@@ -70,6 +70,7 @@ class ResearchState(TypedDict):
     new_evidence_count: int
     claims: List[Dict[str, Any]]
     grounded_summary: str
+    insufficient_evidence_aspects: List[str]
     citation_verification: Optional[Dict[str, Any]]
     grounding_status: str
     summaries: List[Dict[str, Any]]

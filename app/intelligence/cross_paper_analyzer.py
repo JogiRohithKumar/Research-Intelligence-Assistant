@@ -56,20 +56,9 @@ class CrossPaperAnalyzer:
         Main entrypoint: generates grounded ResearchFinding objects representing
         cross-paper agreements, disagreements, and qualified conclusions.
         """
-        if not claims and not self.evidence_by_id:
-            return []
-
-        # Attempt structured LLM analysis with fallback
-        try:
-            findings = self._llm_cross_paper_analysis(claims, comparisons, contradictions, query)
-        except Exception as e:
-            logger.info(f"LLM cross-paper analysis fallback: {e}")
-            findings = self._heuristic_cross_paper_analysis(claims, comparisons, contradictions)
-
-        # Enforce adversarial anti-slop rule: never allow 'All studies agree' if contradictions exist
-        findings = self._enforce_adversarial_qualification(findings, contradictions)
-
-        return findings
+        # Keep claim-level evidence as the authoritative output. A second model
+        # call cannot make an unaudited generalisation trustworthy.
+        return self._heuristic_cross_paper_analysis(claims, comparisons, contradictions)
 
     def _llm_cross_paper_analysis(
         self,
@@ -130,8 +119,8 @@ Known Discrepancies:
                     matching_claim = next((c for c in claims if c.claim_id == cid), None)
                     if matching_claim:
                         valid_eids.extend([e for e in matching_claim.evidence_ids if e in self.evidence_by_id])
-            if not valid_eids and self.evidence_by_id:
-                valid_eids = list(self.evidence_by_id.keys())[:2]
+            if not valid_eids:
+                continue
 
             results.append(
                 ResearchFinding(
@@ -158,67 +147,42 @@ Known Discrepancies:
         Deterministic cross-paper finding generator for offline/fallback operation.
         """
         findings: List[ResearchFinding] = []
-        supported_claims = [c for c in claims if c.support_status in (ClaimSupportStatus.SUPPORTED, ClaimSupportStatus.PARTIALLY_SUPPORTED)]
-
-        # 1. Look for cross-paper agreements (claims from different papers with shared concepts)
-        paper_to_claims: Dict[str, List[ResearchClaim]] = {}
-        for c in supported_claims:
-            for pid in c.source_paper_ids:
-                paper_to_claims.setdefault(pid, []).append(c)
-
-        if len(paper_to_claims) >= 2:
-            # Multi-paper retrieved corpus
-            all_paper_ids = list(paper_to_claims.keys())
-            combined_eids = [eid for c in supported_claims for eid in c.evidence_ids if eid in self.evidence_by_id]
-            if not combined_eids:
-                combined_eids = list(self.evidence_by_id.keys())[:3]
-
-            if not any(ct.is_genuine_contradiction for ct in contradictions):
-                findings.append(
-                    ResearchFinding(
-                        finding_id=f"F{len(findings)+1:03d}",
-                        finding_text=f"The retrieved studies ({', '.join(all_paper_ids[:3])}) generally report consistent findings regarding the investigated techniques.",
-                        finding_type=FindingType.AGREEMENT,
-                        claim_ids=[c.claim_id for c in supported_claims[:4]],
-                        evidence_ids=combined_eids[:4],
-                        paper_ids=all_paper_ids[:3],
-                        support_status=ClaimSupportStatus.SUPPORTED,
-                        explanation="Multiple studies show concordant directional outcomes without direct result conflicts.",
-                    )
-                )
-
-        # 2. Add findings from contradictions / methodology differences
-        for ct in contradictions:
-            ftype = FindingType.CONTRADICTION if ct.is_genuine_contradiction else FindingType.METHODOLOGY_DIFFERENCE
-            findings.append(
-                ResearchFinding(
-                    finding_id=f"F{len(findings)+1:03d}",
-                    finding_text=f"Divergence observed between Paper '{ct.paper_a_id}' and '{ct.paper_b_id}': {ct.topic}.",
-                    finding_type=ftype,
-                    claim_ids=[],
-                    evidence_ids=ct.evidence_ids,
-                    paper_ids=[ct.paper_a_id, ct.paper_b_id],
-                    support_status=ClaimSupportStatus.SUPPORTED,
-                    explanation="; ".join(ct.possible_explanations),
-                )
-            )
-
-        # If zero findings constructed, generate conservative baseline from claims
-        if not findings and supported_claims:
-            c = supported_claims[0]
-            findings.append(
-                ResearchFinding(
-                    finding_id="F001",
-                    finding_text=f"Retrieved evidence provides initial empirical findings: {c.claim_text}",
-                    finding_type=FindingType.QUALIFIED_CONCLUSION,
-                    claim_ids=[c.claim_id],
-                    evidence_ids=[e for e in c.evidence_ids if e in self.evidence_by_id] or list(self.evidence_by_id.keys())[:2],
-                    paper_ids=c.source_paper_ids,
-                    support_status=ClaimSupportStatus.SUPPORTED,
-                    explanation="Single-study finding; broader multi-paper consensus requires further literature.",
-                )
-            )
-
+        seen = set()
+        for claim in claims:
+            if claim.support_status != ClaimSupportStatus.SUPPORTED:
+                continue
+            eids = list(dict.fromkeys(claim.evidence_ids))
+            if not eids or any(e not in self.evidence_by_id for e in eids):
+                continue
+            papers = sorted({self.evidence_by_id[e].paper_id for e in eids})
+            if set(papers) != set(claim.source_paper_ids):
+                continue
+            key = (" ".join(claim.claim_text.lower().split()), tuple(papers))
+            if key in seen:
+                continue
+            seen.add(key)
+            # Keep reported numerical results in the evidence, with their
+            # comparator and metric, rather than losing them to paraphrasing.
+            quotes = []
+            for q in claim.exact_quotes:
+                if any(ch.isdigit() for ch in q) and any(
+                    " ".join(q.split()).casefold() in " ".join(self.evidence_by_id[e].text.split()).casefold()
+                    for e in eids
+                ):
+                    quotes.append(q)
+            text = claim.claim_text
+            if quotes:
+                text += " Reported source excerpt: " + " ".join(quotes)
+            findings.append(ResearchFinding(
+                finding_id=f"F{len(findings)+1:03d}",
+                finding_text=text,
+                finding_type=FindingType.QUALIFIED_CONCLUSION,
+                claim_ids=[claim.claim_id],
+                evidence_ids=eids,
+                paper_ids=papers,
+                support_status=ClaimSupportStatus.SUPPORTED,
+                explanation="Study-specific result; not a claim of cross-study agreement or replication."
+            ))
         return findings
 
     def _enforce_adversarial_qualification(

@@ -76,7 +76,7 @@ class ConsensusSynthesizer:
                 ),
                 divergent_points=divergent or ["Conflicting directional outcomes observed across retrieved studies."],
                 evidence_strength=evidence_strength,
-                supporting_evidence_ids=all_eids[:5],
+                supporting_evidence_ids=list(dict.fromkeys(e for ct in contradictions if ct.is_genuine_contradiction for e in ct.evidence_ids)),
             )
 
         # Use audited finding text directly. Never attach arbitrary evidence IDs.
@@ -86,9 +86,12 @@ class ConsensusSynthesizer:
             return ConsensusSynthesis(consensus_status="INSUFFICIENT_EVIDENCE",
                 synthesis_statement="No audited finding establishes a collective answer.",
                 divergent_points=[], evidence_strength=evidence_strength, supporting_evidence_ids=[])
+        contrast_intro = ("The retrieved studies report contrasting, study-specific outcomes; "
+                          "a consistent advantage across settings has not been established. "
+                          if contradictions else "")
         return ConsensusSynthesis(consensus_status="EMERGING",
-            synthesis_statement=" ".join(f.finding_text for f in supported),
-            divergent_points=[c.topic for c in contradictions],
+            synthesis_statement=contrast_intro + " ".join(f.finding_text for f in supported) + " These study-specific results do not establish a universal conclusion. Differences in tasks, metrics and experimental conditions must be considered; unresolved aspects remain open.",
+            divergent_points=[f"{c.topic}: {c.claim_a} versus {c.claim_b}. {'; '.join(c.possible_explanations)}" for c in contradictions],
             evidence_strength=evidence_strength,
             supporting_evidence_ids=list(dict.fromkeys(e for f in supported for e in f.evidence_ids)))
 

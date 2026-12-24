@@ -33,6 +33,7 @@ from app.db.models import (
 )
 from app.graph.research_graph import research_graph
 from app.jobs.events import job_event_bus
+from app.services.llm_service import research_provider_budget
 
 settings = get_settings()
 
@@ -80,9 +81,15 @@ class JobManager:
                     ).order_by(ResearchJob.created_at, ResearchJob.id).limit(
                         settings.MAX_QUEUED_RESEARCH_JOBS + settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL
                     ).all()
+                with self._active_jobs_lock:
+                    local_work = bool(self._scheduled)
+                if local_work:
+                    delay = 15
+                    self.recover_stale_jobs()
                 if rows:
                     delay = 10  # only poll while durable work is waiting
-                    self.recover_stale_jobs()
+                    if not local_work:
+                        self.recover_stale_jobs()
                     with self._active_jobs_lock:
                         available = settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL - len(self._scheduled)
                         for row in rows:
@@ -276,6 +283,7 @@ class JobManager:
                 "evidence_registry": [],
                 "claims": [],
                 "grounded_summary": "",
+                "insufficient_evidence_aspects": [],
                 "citation_verification": None,
                 "grounding_status": "UNGROUNDED",
                 "summaries": [],
@@ -304,7 +312,8 @@ class JobManager:
             }
 
             # Execute graph
-            result = research_graph.invoke(initial_state, config=config)
+            with research_provider_budget(settings.MAX_RESEARCH_BUDGET_CALLS, settings.MAX_RESEARCH_TIMEOUT_SECONDS):
+                result = research_graph.invoke(initial_state, config=config)
 
             # Lock the durable state before publishing a result. A cancellation
             # or stale-job recovery in another process must not be overwritten.

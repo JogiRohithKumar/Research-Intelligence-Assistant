@@ -48,7 +48,8 @@ class ResearchSearchEngine:
         query: str,
         plan: Optional[SearchPlan] = None,
         limit: Optional[int] = None,
-        search_query: Optional[str] = None
+        search_query: Optional[str] = None,
+        exclude_paper_ids: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """
         Executes complete search and retrieval workflow for a user research query.
@@ -67,7 +68,7 @@ class ResearchSearchEngine:
             additions = [t for t in topical_terms(search_query) if t not in original]
             if additions:
                 scope = scope_terms(query)
-                anchored = scope + [t for t in original if t not in scope] + additions[:1]
+                anchored = list(dict.fromkeys(scope + [t for t in original if t not in scope][:3] + additions[:3] + original))[:8]
                 queries_to_execute = [' '.join(anchored)]
         for alt in plan.alternative_queries[:self.settings.MAX_SEARCH_VARIANTS]:
             if alt and alt.lower() not in [q.lower() for q in queries_to_execute]:
@@ -122,14 +123,16 @@ class ResearchSearchEngine:
         ranked_candidates = self.ranker.rank(deduped_candidates, plan)
 
         # 5. Result Limiting
-        relevant_candidates = [p for p in ranked_candidates if p.relevance_score > 0]
+        excluded = set(exclude_paper_ids or [])
+        relevant_candidates = [p for p in ranked_candidates if p.relevance_score > 0 and p.paper_id not in excluded]
         final_papers = relevant_candidates[:final_limit]
         total_latency_ms = int((time.perf_counter() - start_time) * 1000)
 
         # Structured Telemetry
         telemetry = {
             "query": query,
-            "primary_query": plan.primary_query,
+            "primary_query": queries_to_execute[0],
+            "executed_queries": queries_to_execute,
             "variants_executed": len(queries_to_execute),
             "raw_candidates_count": total_retrieved_raw,
             "duplicates_removed": dedup_count,
@@ -147,7 +150,7 @@ class ResearchSearchEngine:
         )
 
         return {
-            "plan": plan,
+            "plan": plan.model_copy(update={"primary_query": queries_to_execute[0], "alternative_queries": queries_to_execute[1:]}),
             "papers": final_papers,
             "telemetry": telemetry,
         }
