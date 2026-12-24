@@ -21,7 +21,7 @@ class ArxivSearchProvider(SearchProvider):
     Handles XML parsing, metadata extraction, rate limits, and timeouts.
     """
 
-    BASE_URL = "http://export.arxiv.org/api/query"
+    BASE_URL = "https://export.arxiv.org/api/query"
     NAMESPACES = {
         "atom": "http://www.w3.org/2005/Atom",
         "arxiv": "http://arxiv.org/schemas/atom",

@@ -37,7 +37,9 @@ async def lifespan(app: FastAPI):
         if recovered > 0:
             logger.info(f"Startup recovery: cleaned {recovered} stale research jobs.")
     except Exception as err:
-        logger.error(f"Failed to initialize database tables or recover jobs: {err}")
+        logger.error("Failed to initialize database tables or recover jobs (%s).", type(err).__name__)
+        if settings.is_production():
+            raise RuntimeError("Production database initialization failed.") from None
     yield
     logger.info("Shutting down Research Intelligence Assistant...")
 
@@ -246,7 +248,7 @@ def readiness_probe():
             "workers": "ready"
         }
     except Exception as exc:
-        logger.error(f"Readiness probe failed on database connection: {exc}")
+        logger.error("Readiness probe failed on database connection (%s).", type(exc).__name__)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
