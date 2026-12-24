@@ -67,6 +67,7 @@ class ResearchState(TypedDict):
     papers: List[Dict[str, Any]]
     retrieved_documents: List[Dict[str, Any]]
     evidence_registry: List[Dict[str, Any]]
+    new_evidence_count: int
     claims: List[Dict[str, Any]]
     grounded_summary: str
     citation_verification: Optional[Dict[str, Any]]

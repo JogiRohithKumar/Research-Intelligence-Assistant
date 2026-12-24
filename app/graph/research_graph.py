@@ -261,6 +261,7 @@ def rag_node(state: ResearchState) -> Dict[str, Any]:
 
     updates: Dict[str, Any] = {
         "evidence_registry": evidence_list,
+        "new_evidence_count": max(0, len(evidence_list) - len(existing_registry_data)),
         "retrieved_documents": retrieved_docs,
         "agent_logs": [{
             "agent": "rag",
@@ -295,19 +296,25 @@ def summary_node(state: ResearchState) -> Dict[str, Any]:
 
     registry = EvidenceRegistry.from_list(evidence_data, run_id=thread_id)
 
-    # 1. Grounded synthesis: Claims -> Evidence mapping & verification
-    synthesis_res = safe_execute(
-        "Grounded Synthesis",
-        synthesize_grounded_research,
-        query,
-        registry
+    # Re-use screened earlier claims when a later iteration adds no evidence.
+    # A failed refinement must not erase a previously supported answer.
+    prior_claims = state.get("claims") or []
+    prior_supported = any(c.get("support_status") == "SUPPORTED" for c in prior_claims)
+    reuse = prior_supported and state.get("current_iteration", 1) > 1 and state.get("new_evidence_count") == 0
+    synthesis_res = {"success": True, "result": {}} if reuse else safe_execute(
+        "Grounded Synthesis", synthesize_grounded_research, query, registry
     )
-
     synthesis_output = synthesis_res["result"] if synthesis_res["success"] and synthesis_res["result"] else {}
     claims = synthesis_output.get("claims", [])
     grounded_summary = synthesis_output.get("grounded_summary", "")
     verification_data = synthesis_output.get("verification", {})
     grounding_status = verification_data.get("grounding_status", "UNGROUNDED")
+    if prior_supported and not any(c.get("support_status") == "SUPPORTED" for c in claims):
+        claims = prior_claims
+        grounded_summary = state.get("grounded_summary", "")
+        verification_data = state.get("citation_verification") or {}
+        grounding_status = state.get("grounding_status", "PARTIAL")
+        logger.info("Retained earlier supported claims; refinement added no supported findings.")
 
     # 2. Structured per-paper summaries for downstream compatibility
     summary_res = safe_execute(
@@ -539,6 +546,14 @@ def sufficiency_node(state: ResearchState) -> Dict[str, Any]:
         start_time=start_time
     )
 
+    if not any(c.get("support_status") == "SUPPORTED" for c in claims):
+        sufficiency.status = SufficiencyStatus.INSUFFICIENT
+        sufficiency.rationale = "No fully supported research claim is available."
+        sufficiency.supported_claim_count = 0
+        decision.sufficiency = sufficiency
+        if decision.stop_reason == ResearchStopReason.EVIDENCE_SUFFICIENT:
+            decision.stop_reason = ResearchStopReason.NO_PROGRESS
+
     stream_log(
         f"Sufficiency Evaluated: status={sufficiency.status.value}, "
         f"action={decision.action.value}, "
@@ -656,6 +671,11 @@ def report_node(state: ResearchState) -> Dict[str, Any]:
         return {"report": message, "grounded_summary": message, "execution_status": "completed",
                 "grounding_status": "UNGROUNDED", "sufficiency_evaluation": {"status": "INSUFFICIENT", "rationale": message}}
 
+    final_sufficiency = state.get("sufficiency_evaluation") or {}
+    if not any(c.get("support_status") == "SUPPORTED" for c in claims):
+        final_sufficiency = {**final_sufficiency, "status": "INSUFFICIENT",
+                             "rationale": "No fully supported research claim is available."}
+
     report = generate_report(
         query=query,
         summaries=summaries,
@@ -689,7 +709,7 @@ def report_node(state: ResearchState) -> Dict[str, Any]:
         "consensus_synthesis": state.get("consensus_synthesis"),
         "current_iteration": state.get("current_iteration", 1),
         "loop_state": loop_state,
-        "sufficiency_evaluation": state.get("sufficiency_evaluation"),
+        "sufficiency_evaluation": final_sufficiency,
         "research_decision": state.get("research_decision"),
         "actionable_gaps": state.get("actionable_gaps", []),
         "iterations_history": state.get("iterations_history", []),
@@ -704,6 +724,7 @@ def report_node(state: ResearchState) -> Dict[str, Any]:
 
     return {
         "report": report,
+        "sufficiency_evaluation": final_sufficiency,
         "execution_status": "completed",
         "agent_logs": [{
             "agent": "report",
