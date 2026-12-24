@@ -182,10 +182,12 @@ def generate_structured_output(
                 )
 
         except Exception as e:
-            logger.error("LLM API invocation failed on attempt %s (%s)", attempt + 1, type(e).__name__)
+            logger.error("LLM API invocation failed on attempt %s (%s, HTTP=%s)", attempt + 1, type(e).__name__, str(getattr(e, "code", "unknown"))[:12])
             last_error = e
             if _record_provider_failure(target_model, e) or str(getattr(e, "code", "")) == "400":
                 break
+            if attempt < max_retries:
+                time.sleep(1.0)
 
     raise LLMValidationError(
         f"Failed to generate valid structured output for schema '{schema.__name__}' after bounded attempts ({type(last_error).__name__})"
