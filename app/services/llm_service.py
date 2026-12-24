@@ -6,7 +6,7 @@ and graceful multi-stage validation, sanitization, and retry fallback.
 
 import json
 import re
-from threading import local
+from threading import local, Lock
 import time
 from typing import Any, Dict, Optional, Type, TypeVar
 from pydantic import BaseModel, ValidationError
@@ -22,6 +22,30 @@ T = TypeVar("T", bound=BaseModel)
 
 
 _clients = local()
+_circuit_lock = Lock()
+_cooldowns = {}
+
+
+def _check_circuit(model):
+    with _circuit_lock:
+        remaining = _cooldowns.get(model, 0) - time.monotonic()
+    if remaining > 0:
+        raise LLMGenerationError("Model provider temporarily unavailable; retry later.")
+
+
+def _record_provider_failure(model, err):
+    code = str(getattr(err, "code", ""))
+    message = str(err)
+    if code == "429" or "RESOURCE_EXHAUSTED" in message:
+        delay = 60
+    elif code in {"401", "403", "404"}:
+        delay = 300
+    else:
+        return False
+    with _circuit_lock:
+        _cooldowns[model] = max(_cooldowns.get(model, 0), time.monotonic() + delay)
+    return True
+
 
 
 def get_genai_client() -> genai.Client:
@@ -95,6 +119,7 @@ def generate_structured_output(
     """
     settings = get_settings()
     target_model = model or settings.GEMINI_MODEL
+    _check_circuit(target_model)
     client = get_genai_client()
 
     current_prompt = prompt
@@ -157,14 +182,13 @@ def generate_structured_output(
                 )
 
         except Exception as e:
-            logger.error(f"LLM API invocation error on attempt {attempt + 1}: {e}")
+            logger.error("LLM API invocation failed on attempt %s (%s)", attempt + 1, type(e).__name__)
             last_error = e
-            err_msg = str(e)
-            if getattr(e, "code", None) in {400, 401, 403, 404, 429} or "RESOURCE_EXHAUSTED" in err_msg:
+            if _record_provider_failure(target_model, e) or str(getattr(e, "code", "")) == "400":
                 break
 
     raise LLMValidationError(
-        f"Failed to generate valid structured output for schema '{schema.__name__}' after {max_retries + 1} attempts. Last error: {last_error}"
+        f"Failed to generate valid structured output for schema '{schema.__name__}' after bounded attempts ({type(last_error).__name__})"
     )
 
 
@@ -176,6 +200,7 @@ def generate_text(
     """Generates freeform text using the Gemini model."""
     settings = get_settings()
     target_model = model or settings.GEMINI_MODEL
+    _check_circuit(target_model)
     client = get_genai_client()
 
     config = types.GenerateContentConfig(
@@ -193,5 +218,6 @@ def generate_text(
         )
         return (response.text or "").strip()
     except Exception as e:
-        logger.error(f"Text generation failed: {e}")
-        raise LLMGenerationError(f"LLM text generation failed: {e}") from e
+        _record_provider_failure(target_model, e)
+        logger.error("Text generation failed (%s)", type(e).__name__)
+        raise LLMGenerationError("Model text generation failed.") from None

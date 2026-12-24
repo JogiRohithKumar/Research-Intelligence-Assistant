@@ -67,7 +67,7 @@ def authenticate_sse_user(
 
 
 @router.get("/jobs/{job_id}/stream")
-async def stream_job_events(
+def stream_job_events(
     job_id: str,
     request: Request,
     user: User = Depends(authenticate_sse_user),
@@ -93,6 +93,16 @@ async def stream_job_events(
     last_event_id = request.headers.get("Last-Event-ID")
     logger.info(f"SSE client connected to job='{job_id}' (user='{user.id}', last_event_id='{last_event_id}')")
 
+    # SSE can remain open for minutes. End the read transaction before streaming;
+    # the FastAPI dependency otherwise retains the connection until disconnect.
+    terminal_status = job.status
+    terminal = {"COMPLETED": "research_completed", "FAILED": "research_failed", "CANCELLED": "research_cancelled"}
+    db.close()
+    if terminal_status in terminal:
+        async def finished():
+            import json
+            yield {"event": terminal[terminal_status], "data": json.dumps({"job_id": job_id, "status": terminal_status})}
+        return EventSourceResponse(finished())
     event_generator = job_event_bus.subscribe(job_id, last_event_id=last_event_id)
     return EventSourceResponse(event_generator)
 

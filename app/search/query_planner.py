@@ -29,6 +29,25 @@ def topical_terms(text: str) -> List[str]:
                               for w in words if len(w) >= 2 and w not in STOP_WORDS))
 
 
+def has_scope_phrase(text: str, scope: List[str]) -> bool:
+    """Require contiguous normalized scope terms rather than scattered mentions."""
+    if not scope:
+        return True
+    tokens = [w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+              for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP_WORDS]
+    return any(tokens[i:i + len(scope)] == scope for i in range(len(tokens)))
+
+
+def comparison_anchors(query: str) -> List[str]:
+    """Extract the distinctive leading term on each side of an explicit comparison."""
+    parts = re.split(r"\b(?:versus|vs\.?|over|compared (?:with|to)|against)\b", query, maxsplit=1, flags=re.I)
+    if len(parts) != 2:
+        return []
+    left = topical_terms(parts[0])
+    right = topical_terms(re.split(r"\b(?:in|for|within)\b", parts[1], maxsplit=1, flags=re.I)[0])
+    return [left[0], right[0]] if left and right and left[0] != right[0] else []
+
+
 def scope_terms(query: str) -> List[str]:
     """Identify an explicit short application scope (e.g. in machine translation)."""
     match = re.search(r"\b(?:in|for|within)\s+([^,.?!;]+)[?.!]*$", query, re.I)
@@ -72,7 +91,9 @@ class QueryPlanner:
         alternatives = []
         # Relax only non-scope terms. Keep the application and at least one method.
         if len(ordered) > len(scope) + 1:
-            alternatives.append(" ".join(ordered[:max(len(scope) + 1, 3)]))
+            anchors = comparison_anchors(query)
+            relaxed = list(dict.fromkeys(scope + anchors)) if anchors else ordered[:max(len(scope) + 1, 3)]
+            alternatives.append(" ".join(relaxed))
         alternatives = [q for q in alternatives if q != primary][:self.settings.MAX_SEARCH_VARIANTS]
 
         return SearchPlan(

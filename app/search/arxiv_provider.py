@@ -4,6 +4,7 @@ Communicates with arXiv API, parses Atom XML, and normalizes into NormalizedPape
 """
 
 import re
+from collections import OrderedDict
 import threading
 import time
 import urllib.parse
@@ -26,6 +27,9 @@ class ArxivSearchProvider(SearchProvider):
 
     _request_lock = threading.Lock()
     _last_request = 0.0
+    _cache = OrderedDict()
+    _cache_ttl = 600
+    _cache_size = 128
     BASE_URL = "https://export.arxiv.org/api/query"
     NAMESPACES = {
         "atom": "http://www.w3.org/2005/Atom",
@@ -166,6 +170,11 @@ class ArxivSearchProvider(SearchProvider):
 
         try:
             with self._request_lock:
+                cache_key = (search_query, max_results)
+                cached = self._cache.get(cache_key)
+                if cached and time.monotonic() - cached[0] < self._cache_ttl:
+                    self._cache.move_to_end(cache_key)
+                    return [paper.model_copy(deep=True) for paper in cached[1]]
                 wait = 3.0 - (time.monotonic() - type(self)._last_request)
                 if wait > 0:
                     time.sleep(wait)
@@ -193,5 +202,11 @@ class ArxivSearchProvider(SearchProvider):
             if paper is not None:
                 papers.append(paper)
 
+        if papers:
+            with self._request_lock:
+                self._cache[cache_key] = (time.monotonic(), [paper.model_copy(deep=True) for paper in papers])
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._cache_size:
+                    self._cache.popitem(last=False)
         logger.info(f"ArXivProvider retrieved {len(papers)} papers for query: '{trimmed}'")
         return papers

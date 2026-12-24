@@ -51,6 +51,7 @@ class TestSearchAndRetrievalEngine(unittest.TestCase):
         self.planner = QueryPlanner()
         self.deduplicator = Deduplicator()
         self.ranker = QueryRanker()
+        ArxivSearchProvider._cache.clear()
 
     # =========================================================================
     # 1. QUERY PLANNING TESTS
@@ -79,6 +80,23 @@ class TestSearchAndRetrievalEngine(unittest.TestCase):
             title="Vision transformer kidney stone imaging", abstract="Transformer architecture for imaging.")
         self.assertGreater(self.ranker.calculate_score(relevant, plan), 0)
         self.assertEqual(self.ranker.calculate_score(wrong, plan), 0)
+
+    def test_incidental_scope_and_missing_comparator_rejected(self):
+        plan = self.planner.plan("What evidence supports transformer architectures over recurrent neural networks in machine translation?")
+        cases = [
+            ("direct", "A Comparison of Transformer and Recurrent Neural Networks on Multilingual Neural Machine Translation",
+             "We compare recurrent and transformer models on machine translation.", True),
+            ("incidental", "Text Classification: Neural Networks VS Machine Learning Models VS Pre-trained Models",
+             "The transformer model was firstly introduced in the context of machine translation. We compare recurrent and transformer networks for text classification.", False),
+            ("one-sided", "Transformer-Based Neural Machine Translation",
+             "We evaluate transformer architecture for machine translation.", False),
+            ("abstract-scope", "Sequence Modeling",
+             "We evaluate transformer and recurrent neural networks on machine translation tasks.", True),
+        ]
+        for pid, title, abstract, relevant in cases:
+            with self.subTest(pid=pid):
+                paper = NormalizedPaper(id=pid, paper_id=pid, title=title, abstract=abstract)
+                self.assertEqual(self.ranker.calculate_score(paper, plan) > 0, relevant)
 
     def test_complex_query_planning(self):
         """Verify QueryPlanner handles complex queries with punctuation and symbols."""

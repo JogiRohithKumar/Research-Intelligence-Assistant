@@ -9,7 +9,7 @@ import json
 import time
 import threading
 import uuid
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from app.core.logging import SECRET_PATTERNS, logger
@@ -48,7 +48,7 @@ class JobEventBus:
 
     def __init__(self):
         self._subscribers = defaultdict(list)
-        self._event_history = defaultdict(list)
+        self._event_history = OrderedDict()
         self._lock = threading.RLock()
 
     async def publish(self, job_id, event_type, data=None):
@@ -59,21 +59,30 @@ class JobEventBus:
                   "event": event_type, "data": sanitize_event_payload(data or {}),
                   "timestamp": time.time()}
         with self._lock:
-            history = self._event_history[job_id]
+            history = self._event_history.setdefault(job_id, [])
+            self._event_history.move_to_end(job_id)
             history.append(record)
             del history[:-50]
+            while len(self._event_history) > 256:
+                self._event_history.popitem(last=False)
             for loop, queue in self._subscribers.get(job_id, []):
                 try:
-                    loop.call_soon_threadsafe(queue.put_nowait, record)
+                    loop.call_soon_threadsafe(self._offer, queue, record)
                 except RuntimeError:
                     pass
+
+    @staticmethod
+    def _offer(queue, record):
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(record)
 
     def get_history(self, job_id):
         with self._lock:
             return list(self._event_history.get(job_id, []))
 
     async def subscribe(self, job_id, last_event_id=None):
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=64)
         subscriber = (asyncio.get_running_loop(), queue)
         terminal = {"research_completed", "research_failed", "research_cancelled"}
         with self._lock:

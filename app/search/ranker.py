@@ -8,7 +8,7 @@ import re
 from typing import Any, Dict, List, Optional, Set
 from app.core.logging import logger
 from app.models.domain import NormalizedPaper, SearchPlan
-from app.search.query_planner import topical_terms, scope_terms
+from app.search.query_planner import topical_terms, scope_terms, has_scope_phrase, comparison_anchors
 
 # Standard domain-agnostic English stop words
 STOP_WORDS: Set[str] = {
@@ -65,7 +65,25 @@ class QueryRanker:
         title_tokens = set(topical_terms(paper.title))
         abstract_tokens = set(topical_terms(paper.abstract))
         matched = set(query_tokens) & (title_tokens | abstract_tokens)
-        scope = set(scope_terms(query_text))
+        scope_list = scope_terms(query_text)
+        scope = set(scope_list)
+        anchors = set(comparison_anchors(query_text))
+        title_scoped = has_scope_phrase(paper.title, scope_list)
+        # Abstract-only scope must occur in a sentence reporting the study's own
+        # objective/method/result, rather than an introductory historical reference.
+        substantive_scope = any(
+            has_scope_phrase(sentence, scope_list)
+            and re.search(r"\b(?:we|our|this (?:study|work|paper)|evaluat\w*|experiment\w*|result\w*|compar\w*|benchmark\w*|test\w*)\b", sentence, re.I)
+            for sentence in re.split(r"(?<=[.!?])\s+", paper.abstract)
+        )
+        if scope and not title_scoped and not substantive_scope:
+            paper.relevance_score = 0.0
+            paper.ranking_explanation = "rejected: application scope is incidental or absent"
+            return 0.0
+        if anchors and not anchors.issubset(matched):
+            paper.relevance_score = 0.0
+            paper.ranking_explanation = "rejected: one side of the requested comparison is missing"
+            return 0.0
         methods = set(query_tokens) - scope
         if (not scope.issubset(matched) or
                 (methods and not (matched & methods)) or
@@ -129,6 +147,7 @@ class QueryRanker:
 
         raw_score = (
             title_score +
+            (0.12 if scope and title_scoped else 0.0) +
             abstract_score +
             concept_score +
             exact_phrase_bonus +

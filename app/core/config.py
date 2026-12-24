@@ -64,7 +64,9 @@ class Settings(BaseSettings):
     RATE_LIMIT_RESEARCH: str = "5/minute"
     RATE_LIMIT_STATUS: str = "60/minute"
     MAX_CONCURRENT_RESEARCH_JOBS_PER_USER: int = 2
-    MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL: int = 2
+    MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL: int = Field(default=2, ge=1, le=8)
+    MAX_QUEUED_RESEARCH_JOBS: int = Field(default=8, ge=1, le=100)
+    JOB_STALE_GRACE_SECONDS: int = Field(default=600, ge=300)
     MAX_RESEARCH_TIMEOUT_SECONDS: int = 300
     MAX_REQUEST_BODY_BYTES: int = 1024 * 1024  # 1MB limit
 

@@ -49,14 +49,19 @@ async def lifespan(app: FastAPI):
         logger.info("Relational database schema verified.")
         from app.jobs.manager import job_manager
         recovered = job_manager.recover_stale_jobs()
+        job_manager.start()
         if recovered > 0:
             logger.info(f"Startup recovery: cleaned {recovered} stale research jobs.")
     except Exception as err:
         logger.error("Failed to initialize database tables or recover jobs (%s).", type(err).__name__)
         if settings.is_production():
             raise RuntimeError("Production database initialization failed.") from None
-    yield
-    logger.info("Shutting down Research Intelligence Assistant...")
+    try:
+        yield
+    finally:
+        from app.jobs.manager import job_manager
+        job_manager.shutdown(wait=False)
+        logger.info("Shutting down Research Intelligence Assistant...")
 
 
 app = FastAPI(
@@ -106,7 +111,7 @@ async def correlation_and_metrics_middleware(request: Request, call_next):
         # Record genuine observability metrics
         metrics.record_request(
             method=request.method,
-            endpoint=request.url.path,
+            endpoint=getattr(request.scope.get("route"), "path", "unmatched"),
             status_code=response.status_code,
             duration_seconds=duration
         )
@@ -117,7 +122,7 @@ async def correlation_and_metrics_middleware(request: Request, call_next):
         duration = time.time() - start_time
         metrics.record_request(
             method=request.method,
-            endpoint=request.url.path,
+            endpoint=getattr(request.scope.get("route"), "path", "unmatched"),
             status_code=500,
             duration_seconds=duration
         )

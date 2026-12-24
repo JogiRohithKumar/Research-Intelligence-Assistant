@@ -8,7 +8,7 @@ import hashlib
 from typing import Any, Dict, List, Optional, Set, Union
 from app.core.config import get_settings
 from app.core.logging import logger
-from app.search.query_planner import topical_terms
+from app.search.query_planner import topical_terms, scope_terms, has_scope_phrase
 from app.models.domain import EvidenceChunk, EvidenceSourceType, NormalizedPaper, RetrievedDocument
 from app.rag.chunker import chunk_document
 from app.rag.evidence import EvidenceRegistry, generate_evidence_id
@@ -55,7 +55,11 @@ class EvidenceRetriever:
                     paper_lookup[pid] = p_dict
 
         # 1. Query vector store
-        raw_docs: List[RetrievedDocument] = retrieve_context(query, top_k=k * 2)
+        raw_docs: List[RetrievedDocument] = (
+            retrieve_context(query, top_k=k * 2, filters={"paper_id": {"$in": list(paper_lookup)}})
+            if paper_lookup else []
+        )
+        scope = scope_terms(query)
 
         seen_content_hashes: Set[str] = set()
         for existing_chunk in registry.all_chunks():
@@ -73,15 +77,9 @@ class EvidenceRetriever:
 
             # Session Scope Check: If candidate papers provided, ensure doc belongs to one
             matching_paper = paper_lookup.get(doc.paper_id)
-            if papers and not matching_paper:
-                # Try matching by title
-                for cand in paper_lookup.values():
-                    if cand.get("title", "").strip().lower() == doc.paper_title.strip().lower():
-                        matching_paper = cand
-                        break
-
-            # If not in candidate papers and candidates exist, skip to prevent cross-run pollution
-            if papers and not matching_paper:
+            if not matching_paper:
+                continue
+            if scope and not (has_scope_phrase(doc.paper_title, scope) or has_scope_phrase(doc.content, scope)):
                 continue
 
             content_hash = self._normalize_text(doc.content)
@@ -155,6 +153,8 @@ class EvidenceRetriever:
                     if len(registry.all_chunks()) >= max_allowed:
                         break
                     ch_text = ch["content"]
+                    if scope and not (has_scope_phrase(p_dict.get("title", ""), scope) or has_scope_phrase(ch_text, scope)):
+                        continue
                     query_tokens = set(topical_terms(query))
                     overlap = len(query_tokens & set(topical_terms(ch_text))) / max(1, len(query_tokens))
                     if overlap < min_score:

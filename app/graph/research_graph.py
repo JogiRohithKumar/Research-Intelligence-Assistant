@@ -245,22 +245,13 @@ def rag_node(state: ResearchState) -> Dict[str, Any]:
     registry = ev_result["result"] if ev_result["success"] and ev_result["result"] else (existing_registry or EvidenceRegistry(run_id=thread_id))
     evidence_list = registry.to_list()
 
-    # Also capture raw vector context
-    retrieval_result = safe_execute(
-        "RAG Retrieve",
-        retrieve_context,
-        query
-    )
-    retrieved_docs: List[Dict[str, Any]] = list(state.get("retrieved_documents", []))
-    if retrieval_result["success"] and retrieval_result["result"]:
-        new_docs = [
-            doc.model_dump() if hasattr(doc, "model_dump") else doc
-            for doc in retrieval_result["result"]
-        ]
-        seen_doc_ids = {d.get("doc_id") for d in retrieved_docs if d.get("doc_id")}
-        for nd in new_docs:
-            if nd.get("doc_id") not in seen_doc_ids:
-                retrieved_docs.append(nd)
+    # Derive display context from the scoped registry, avoiding a second global
+    # vector query and preventing other jobs' sources from leaking into this report.
+    retrieved_docs = [{
+        "doc_id": c.chunk_id, "paper_id": c.paper_id, "paper_title": c.title,
+        "content": c.text, "chunk_index": c.chunk_index, "score": c.retrieval_score,
+        "metadata": c.metadata,
+    } for c in registry.all_chunks()]
 
     stream_log(f"RAG Evidence Registry Built: {len(evidence_list)} verified evidence chunks")
     emit_lifecycle_event("evidence_retrieval", {

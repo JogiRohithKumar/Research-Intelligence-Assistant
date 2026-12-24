@@ -5,8 +5,16 @@ Records genuine operational measurements without simulated numbers or fake telem
 
 import threading
 import time
+import math
 from collections import defaultdict
 from typing import Any, Dict
+
+
+def percentile(samples, fraction):
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return round(ordered[max(0, math.ceil(len(ordered) * fraction) - 1)], 4)
 
 
 class ObservabilityRegistry:
@@ -36,7 +44,7 @@ class ObservabilityRegistry:
         """Records a research job state transition."""
         with self._lock:
             self.research_jobs_total[status] += 1
-            if duration_seconds > 0:
+            if duration_seconds > 0 and status == "COMPLETED":
                 self.research_job_durations.append(duration_seconds)
                 if len(self.research_job_durations) > 1000:
                     self.research_job_durations.pop(0)
@@ -72,11 +80,16 @@ class ObservabilityRegistry:
                     "total_requests": sum(self.api_requests_total.values()),
                     "by_route": dict(self.api_requests_total),
                     "avg_duration_seconds": round(avg_api_duration, 4),
-                    "p95_duration_seconds": round(p95_api_duration, 4)
+                    "p95_duration_seconds": percentile(durations, 0.95),
+                    "p50_duration_seconds": percentile(durations, 0.50),
+                    "latency_sample_count": len(durations)
                 },
                 "research_jobs": {
                     "by_status": dict(self.research_jobs_total),
-                    "avg_duration_seconds": round(avg_job_duration, 2)
+                    "avg_duration_seconds": round(avg_job_duration, 2),
+                    "p50_duration_seconds": percentile(job_durations, 0.50),
+                    "p95_duration_seconds": percentile(job_durations, 0.95),
+                    "latency_sample_count": len(job_durations)
                 },
                 "failures": {
                     "providers": dict(self.provider_failures_total),

@@ -34,6 +34,8 @@ def create_db_engine():
                 pool_size=curr_settings.DATABASE_POOL_SIZE,
                 max_overflow=curr_settings.DATABASE_MAX_OVERFLOW,
                 pool_pre_ping=True,
+                pool_recycle=240,
+                pool_timeout=10,
                 connect_args={"connect_timeout": 10}
             )
             # Verify connectivity immediately

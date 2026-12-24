@@ -200,14 +200,14 @@ VERIFICATION RULES:
         evidence_chunks: List[EvidenceChunk]
     ) -> EvidenceSupportResult:
         """
-        High-precision deterministic semantic support verification.
+        Conservative deterministic support screening; not a semantic entailment proof.
         Analyzes lexical entailment, quantitative metrics, scope expansion, and causal mechanism assertions.
         """
         claim_text = claim.claim_text.strip()
         claim_lower = claim_text.lower()
         chunk_eids = [c.evidence_id for c in evidence_chunks]
 
-        combined_evidence = " ".join(f"{c.title} {c.section or ''} {c.text}" for c in evidence_chunks)
+        combined_evidence = " ".join(c.text for c in evidence_chunks)
         evidence_lower = combined_evidence.lower()
 
         # A. Check for explicit cross-paper reference mismatch
@@ -309,12 +309,12 @@ VERIFICATION RULES:
             )
 
         # F. Direct Support vs Partial Support evaluation
-        if coverage >= 0.55:
+        if coverage >= 0.70:
             return EvidenceSupportResult(
                 claim_id=claim.claim_id,
                 verdict=SupportVerdict.SUPPORTED,
                 supporting_evidence_ids=chunk_eids,
-                explanation=f"Evidence directly substantiates factual claim propositions and metrics ({coverage:.1%} content alignment)."
+                explanation=f"Evidence passed lexical alignment and quantitative checks ({coverage:.1%} content alignment)."
             )
         else:
             return EvidenceSupportResult(
