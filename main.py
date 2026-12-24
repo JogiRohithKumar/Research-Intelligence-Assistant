@@ -5,6 +5,7 @@ correlation tracing, rate limiting, and secure HTTP headers.
 """
 
 import time
+import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +24,20 @@ from app.core.rate_limiter import limiter
 from app.db.base import init_db
 
 settings = get_settings()
+
+
+class RedactAccessQuery(logging.Filter):
+    """Avoid writing query-string credentials into Uvicorn access logs."""
+    def filter(self, record):
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            args = list(record.args)
+            if isinstance(args[2], str):
+                args[2] = args[2].split("?", 1)[0]
+            record.args = tuple(args)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(RedactAccessQuery())
 
 
 @asynccontextmanager

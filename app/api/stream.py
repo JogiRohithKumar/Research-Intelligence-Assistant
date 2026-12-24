@@ -25,19 +25,15 @@ router = APIRouter(tags=["Streaming"])
 
 def authenticate_sse_user(
     request: Request,
-    token: Optional[str] = Query(None),
     db: Session = Depends(get_db)
 ) -> User:
     """
-    Authenticates SSE stream connection from Authorization header or URL token parameter.
-    Standard EventSource in web browsers cannot customize headers, necessitating URL token support.
+    Authenticates SSE streams exclusively with bearer headers.
     """
     auth_token = None
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
         auth_token = auth_header.split(" ", 1)[1]
-    elif token:
-        auth_token = token
 
     if auth_token:
         try:
@@ -102,12 +98,10 @@ async def stream_job_events(
 
 
 @router.get("/stream")
-def legacy_stream_events():
+def legacy_stream_events(user: User = Depends(authenticate_sse_user)):
     """
     Maintained for backward compatibility with Stage 1-6 smoke test assertions.
     Returns recent global events.
     """
-    events = get_stream_events()
-    return {
-        "events": events
-    }
+    # Legacy global events could expose other users' research. Use job-scoped streams instead.
+    return {"events": []}

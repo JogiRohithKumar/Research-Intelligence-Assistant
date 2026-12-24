@@ -165,47 +165,42 @@ export async function cancelResearchJob(jobId) {
  * Emits real events: research_started, agent_log, research_completed, research_failed, research_cancelled.
  */
 export function subscribeJobStream(jobId, onEvent, onError) {
+  const controller = new AbortController();
+  const streamUrl = `${API_URL}/jobs/${encodeURIComponent(jobId)}/stream`;
   const token = getToken();
-  const tokenParam = token ? `?token=${encodeURIComponent(token)}` : "";
-  const streamUrl = `${API_URL}/jobs/${encodeURIComponent(jobId)}/stream${tokenParam}`;
-
-  const eventSource = new EventSource(streamUrl);
-
-  const eventTypes = [
-    "ping",
-    "research_started",
-    "iteration_started",
-    "search_started",
-    "search_completed",
-    "evidence_retrieval",
-    "intelligence",
-    "sufficiency",
-    "targeted_query",
-    "iteration_completed",
-    "agent_log",
-    "research_completed",
-    "research_failed",
-    "research_cancelled"
-  ];
-
-  eventTypes.forEach((type) => {
-    eventSource.addEventListener(type, (e) => {
-      try {
-        const parsed = JSON.parse(e.data);
-        onEvent({ type, data: parsed });
-      } catch {
-        onEvent({ type, data: e.data });
+  (async () => {
+    try {
+      const response = await fetch(streamUrl, {
+        headers: { Accept: "text/event-stream", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        signal: controller.signal,
+        cache: "no-store"
+      });
+      if (!response.ok || !response.body) throw new Error(`Streaming unavailable (${response.status})`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let match;
+        while ((match = /\r?\n\r?\n/.exec(buffer))) {
+          const frame = buffer.slice(0, match.index);
+          buffer = buffer.slice(match.index + match[0].length);
+          const lines = frame.split(/\r?\n/);
+          const type = lines.find(line => line.startsWith("event:"))?.slice(6).trim() || "message";
+          const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).replace(/^ /, "")).join("\n");
+          if (!data) continue;
+          let parsed;
+          try { parsed = JSON.parse(data); } catch { parsed = data; }
+          onEvent({type, data: parsed});
+        }
       }
-    });
-  });
-
-  eventSource.onerror = (err) => {
-    if (onError) onError(err);
-  };
-
-  return () => {
-    eventSource.close();
-  };
+    } catch (err) {
+      if (!controller.signal.aborted) onError?.(err);
+    }
+  })();
+  return () => controller.abort();
 }
 
 /**
