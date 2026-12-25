@@ -401,6 +401,14 @@ def health_check():
         "database": "configured"
     }
 
+@app.get("/health/version")
+def version_probe():
+    return {
+        "version": settings.APP_VERSION,
+        "commit": os.getenv("RENDER_GIT_COMMIT", "local"),
+        "instance": os.getenv("RENDER_INSTANCE_ID", "local")
+    }
+
 
 # -------------------------------------------------------------
 # MOUNT ROUTERS
