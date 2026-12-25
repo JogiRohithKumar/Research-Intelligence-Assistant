@@ -10,7 +10,8 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from sqlalchemy import text
 from typing import Any, Dict, Optional
 
 def utc_now():
@@ -32,6 +33,7 @@ from app.db.models import (
 )
 from app.graph.research_graph import research_graph
 from app.jobs.events import job_event_bus
+from app.services.llm_service import research_provider_budget
 
 settings = get_settings()
 
@@ -45,7 +47,78 @@ class JobManager:
             thread_name_prefix="research_worker"
         )
         self._cancellation_flags: Dict[str, bool] = {}
-        self._active_jobs_lock = threading.Lock()
+        self._active_jobs_lock = threading.RLock()
+        self._scheduled = set()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._dispatcher = None
+
+    def _admission_lock(self, db):
+        # Same transaction-scoped lock on all PostgreSQL processes, including
+        # overlapping deployments. The local lock covers SQLite development.
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(72468193)"))
+
+    def start(self):
+        with self._active_jobs_lock:
+            if self._dispatcher and self._dispatcher.is_alive():
+                return
+            self._ensure_executor()
+            self._stop.clear()
+            self._dispatcher = threading.Thread(target=self._dispatch_loop, daemon=True, name="research_dispatch")
+            self._dispatcher.start()
+            self._wake.set()
+
+    def _dispatch_loop(self):
+        while not self._stop.is_set():
+            self._wake.clear()
+            delay = None
+            try:
+                with SessionLocal() as db:
+                    rows = db.query(ResearchJob.id, ResearchJob.session_id, ResearchJob.user_id,
+                                    ResearchSession.original_query).join(ResearchSession).filter(
+                        ResearchJob.status == "QUEUED"
+                    ).order_by(ResearchJob.created_at, ResearchJob.id).limit(
+                        settings.MAX_QUEUED_RESEARCH_JOBS + settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL
+                    ).all()
+                with self._active_jobs_lock:
+                    local_work = bool(self._scheduled)
+                if local_work:
+                    delay = 15
+                    self.recover_stale_jobs()
+                if rows:
+                    delay = 10  # only poll while durable work is waiting
+                    if not local_work:
+                        self.recover_stale_jobs()
+                    with self._active_jobs_lock:
+                        available = settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL - len(self._scheduled)
+                        for row in rows:
+                            if available <= 0 or self._stop.is_set():
+                                break
+                            if row.id in self._scheduled:
+                                continue
+                            self._scheduled.add(row.id)
+                            try:
+                                future = self._executor.submit(self._execute_worker, *tuple(row))
+                                future.add_done_callback(lambda f, jid=row.id: self._worker_done(jid, f))
+                                available -= 1
+                            except Exception:
+                                self._scheduled.discard(row.id)
+                                raise
+            except Exception as exc:
+                logger.warning("Durable dispatcher temporarily unavailable (%s)", type(exc).__name__)
+                delay = 15
+            self._wake.wait(delay)
+
+    def _worker_done(self, job_id, future):
+        with self._active_jobs_lock:
+            self._scheduled.discard(job_id)
+        if not future.cancelled() and future.exception():
+            logger.warning("Background job %s ended with an error", job_id)
+        # Wake on completion; capacity-only returns use the delayed retry.
+        if not future.cancelled() and (future.exception() or (future.result() or {}).get("status") != "QUEUED"):
+            self._wake.set()
+
 
     def submit_job(
         self,
@@ -59,9 +132,13 @@ class JobManager:
         Validates concurrency, enforces idempotency, enqueues background worker,
         and returns durable job metadata.
         """
+        self.recover_stale_jobs()
         db = SessionLocal()
+        self._active_jobs_lock.acquire()
         try:
+            self._admission_lock(db)
             # 1. Idempotency Check: return existing active job if key was previously submitted
+            query = query.strip()
             if idempotency_key:
                 existing_key_job = db.query(ResearchJob).filter(
                     ResearchJob.user_id == user.id,
@@ -71,13 +148,19 @@ class JobManager:
                     logger.info(f"Duplicate request detected via idempotency key='{idempotency_key}', returning job='{existing_key_job.id}'")
                     return self._job_to_dict(existing_key_job)
 
-            # 2. Concurrency Checks
+            # Deduplicate before rejecting on capacity.
+            duplicate_active = db.query(ResearchJob).filter(
+                ResearchJob.user_id == user.id,
+                ResearchJob.status.in_(["QUEUED", "RUNNING"])
+            ).join(ResearchSession).filter(ResearchSession.original_query == query.strip()).first()
+            if duplicate_active:
+                return self._job_to_dict(duplicate_active)
+
             active_global = db.query(ResearchJob).filter(
                 ResearchJob.status.in_(["QUEUED", "RUNNING"])
             ).count()
-            if active_global >= settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL:
-                raise ConflictError("Global concurrent research job limit reached. Please retry in a few moments.")
-
+            if active_global >= settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL + settings.MAX_QUEUED_RESEARCH_JOBS:
+                raise ConflictError("Research queue is full. Please retry shortly.")
             active_user = db.query(ResearchJob).filter(
                 ResearchJob.user_id == user.id,
                 ResearchJob.status.in_(["QUEUED", "RUNNING"])
@@ -85,21 +168,19 @@ class JobManager:
             if active_user >= settings.MAX_CONCURRENT_RESEARCH_JOBS_PER_USER:
                 raise ConflictError("You have reached the maximum allowed concurrent active research jobs.")
 
-            # 3. Duplicate active job check for exact same query
-            duplicate_active = db.query(ResearchJob).filter(
-                ResearchJob.user_id == user.id,
-                ResearchJob.status.in_(["QUEUED", "RUNNING"])
-            ).join(ResearchSession).filter(ResearchSession.original_query == query.strip()).first()
-            if duplicate_active:
-                logger.info(f"Existing active job '{duplicate_active.id}' found for query='{query}', returning it directly.")
-                return self._job_to_dict(duplicate_active)
-
             # 4. Resolve or create ResearchSession
             if session_id:
                 session = db.query(ResearchSession).filter(ResearchSession.id == session_id).first()
                 if session:
                     if session.user_id != user.id:
                         raise AuthorizationError("Access denied: You do not own this research session.")
+                    if db.query(ResearchJob).filter(
+                        ResearchJob.session_id == session.id,
+                        ResearchJob.status.in_(["QUEUED", "RUNNING"])
+                    ).first():
+                        raise ConflictError("This session already has an active job.")
+                    session.original_query = query
+                    session.status = "QUEUED"
                 else:
                     session = ResearchSession(
                         id=session_id,
@@ -111,7 +192,7 @@ class JobManager:
                     db.add(session)
             else:
                 query_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()[:8]
-                resolved_session_id = f"thread_{query_hash}_{int(time.time())}"
+                resolved_session_id = f"thread_{query_hash}_{uuid.uuid4().hex[:12]}"
                 session = ResearchSession(
                     id=resolved_session_id,
                     user_id=user.id,
@@ -138,16 +219,18 @@ class JobManager:
             metrics.record_job_lifecycle("QUEUED")
             logger.info(f"Created research job='{job_id}' for session='{session.id}', user='{user.id}'")
 
-            # 6. Execute synchronously if requested, or dispatch to background thread pool
-            if sync:
-                return self._execute_worker(job_id, session.id, user.id, query)
-            else:
-                self._ensure_executor()
-                self._executor.submit(self._execute_worker, job_id, session.id, user.id, query)
-                return self._job_to_dict(job)
-
+            response = self._job_to_dict(job)
+            args = (job_id, session.id, user.id, query)
         finally:
             db.close()
+            self._active_jobs_lock.release()
+
+        # Synchronous mode is for local tests; production always queues.
+        if sync and not settings.is_production():
+            return self._execute_worker(*args)
+        self.start()
+        self._wake.set()
+        return response
 
     def _execute_worker(self, job_id: str, session_id: str, user_id: str, query: str) -> Dict[str, Any]:
         """Background thread execution worker for LangGraph research workflow."""
@@ -156,17 +239,22 @@ class JobManager:
         db = SessionLocal()
 
         try:
-            # Mark Job as RUNNING
-            job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
-            if job:
-                job.status = "RUNNING"
-                job.started_at = utc_now()
+            # Atomic claim: cancelled, already claimed or terminal jobs never execute.
+            with self._active_jobs_lock:
+                self._admission_lock(db)
+                if db.query(ResearchJob).filter(ResearchJob.status == "RUNNING").count() >= settings.MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL:
+                    return {"status": "QUEUED", "job_id": job_id}
+                claimed = db.query(ResearchJob).filter(
+                    ResearchJob.id == job_id, ResearchJob.status == "QUEUED"
+                ).update({"status": "RUNNING", "started_at": utc_now()}, synchronize_session=False)
+                if claimed != 1:
+                    db.rollback()
+                    return {"status": "not_claimed", "job_id": job_id}
+                db.query(ResearchSession).filter(ResearchSession.id == session_id).update(
+                    {"status": "RUNNING"}, synchronize_session=False)
                 db.commit()
-
-            session = db.query(ResearchSession).filter(ResearchSession.id == session_id).first()
-            if session:
-                session.status = "RUNNING"
-                db.commit()
+            # Never hold a DB transaction or connection during network/LLM work.
+            db.close()
 
             metrics.record_job_lifecycle("RUNNING")
             job_event_bus.publish_sync(job_id, "research_started", {
@@ -177,13 +265,14 @@ class JobManager:
 
             # Check for cancellation before execution
             if self._is_cancelled(job_id):
-                return self._handle_cancellation(job_id, session_id, db)
+                return {"status": "CANCELLED", "job_id": job_id}
 
             # Construct initial state with user-partitioned checkpoint thread_id
-            checkpoint_thread_id = f"usr_{user_id}:sess_{session_id}"
+            checkpoint_thread_id = f"usr_{user_id}:sess_{session_id}:job_{job_id}"
             config = {"configurable": {"thread_id": checkpoint_thread_id}}
             initial_state = {
                 "query": query,
+                "search_query": None,
                 "thread_id": session_id,
                 "retry_count": 0,
                 "execution_status": "in_progress",
@@ -194,6 +283,7 @@ class JobManager:
                 "evidence_registry": [],
                 "claims": [],
                 "grounded_summary": "",
+                "insufficient_evidence_aspects": [],
                 "citation_verification": None,
                 "grounding_status": "UNGROUNDED",
                 "summaries": [],
@@ -222,11 +312,18 @@ class JobManager:
             }
 
             # Execute graph
-            result = research_graph.invoke(initial_state, config=config)
+            with research_provider_budget(settings.MAX_RESEARCH_BUDGET_CALLS, settings.MAX_RESEARCH_TIMEOUT_SECONDS):
+                result = research_graph.invoke(initial_state, config=config)
 
-            # Check if cancelled during execution
-            if self._is_cancelled(job_id):
-                return self._handle_cancellation(job_id, session_id, db)
+            # Lock the durable state before publishing a result. A cancellation
+            # or stale-job recovery in another process must not be overwritten.
+            job = db.query(ResearchJob).filter(ResearchJob.id == job_id).with_for_update().first()
+            if not job or job.status != "RUNNING" or self._is_cancelled(job_id):
+                db.rollback()
+                return {"status": "not_running", "job_id": job_id}
+
+            if result.get("execution_status") != "completed" or not result.get("report"):
+                raise RuntimeError("Research pipeline stopped before producing a report.")
 
             # Execution successful: Persist durable results
             duration = round(time.time() - start_time, 2)
@@ -320,11 +417,14 @@ class JobManager:
 
             try:
                 db.rollback()
-                job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
+                job = db.query(ResearchJob).filter(ResearchJob.id == job_id).with_for_update().first()
+                if not job or job.status != "RUNNING":
+                    db.rollback()
+                    return {"status": "not_running", "job_id": job_id}
                 if job:
                     job.status = "FAILED"
                     job.completed_at = utc_now()
-                    job.error_message = str(err)
+                    job.error_message = "Research execution failed before a complete report was available."
                     job.error_code = "execution_error"
                     job.duration_seconds = duration
 
@@ -355,7 +455,7 @@ class JobManager:
         """Safely stops an active research job and persists cancellation state."""
         db = SessionLocal()
         try:
-            job = db.query(ResearchJob).filter(ResearchJob.id == job_id).first()
+            job = db.query(ResearchJob).filter(ResearchJob.id == job_id).with_for_update().first()
             if not job:
                 raise ResourceNotFoundError(f"Research job '{job_id}' not found")
             if job.user_id != user.id:
@@ -369,7 +469,8 @@ class JobManager:
                 }
 
             # Set in-memory cancellation flag
-            self._cancellation_flags[job_id] = True
+            if job.status == "RUNNING":
+                self._cancellation_flags[job_id] = True
 
             # Mark state
             job.status = "CANCELLED"
@@ -428,35 +529,34 @@ class JobManager:
         }
 
     def recover_stale_jobs(self) -> int:
-        """
-        Recovers orphaned jobs left in QUEUED or RUNNING state from a previous crash/restart.
-        Marks them as FAILED to prevent persistent concurrency blocks.
-        """
-        db = SessionLocal()
+        """Keep durable queued work; expire only running jobs past a conservative grace period."""
         recovered_count = 0
-        try:
-            stale_jobs = db.query(ResearchJob).filter(
-                ResearchJob.status.in_(["QUEUED", "RUNNING"])
-            ).all()
-            for job in stale_jobs:
-                job.status = "FAILED"
-                job.error_code = "PROCESS_INTERRUPTED"
-                job.error_message = "Research job was interrupted by a server restart or process termination."
-                job.completed_at = utc_now()
-                recovered_count += 1
-            if recovered_count > 0:
+        with SessionLocal() as db:
+            try:
+                cutoff = utc_now() - timedelta(seconds=settings.JOB_STALE_GRACE_SECONDS)
+                stale_jobs = db.query(ResearchJob).filter(
+                    ResearchJob.status == "RUNNING", ResearchJob.started_at < cutoff
+                ).with_for_update(skip_locked=True).all()
+                for job in stale_jobs:
+                    job.status = "FAILED"
+                    job.error_code = "PROCESS_INTERRUPTED"
+                    job.error_message = "Research execution exceeded the recovery grace period; please retry."
+                    job.completed_at = utc_now()
+                    db.query(ResearchSession).filter(ResearchSession.id == job.session_id).update(
+                        {"status": "FAILED"}, synchronize_session=False)
+                    recovered_count += 1
                 db.commit()
-                logger.warning(f"JobManager startup recovery: marked {recovered_count} orphaned job(s) as FAILED.")
-        except Exception as exc:
-            db.rollback()
-            logger.error(f"Failed to recover stale jobs on startup: {exc}")
-        finally:
-            db.close()
+            except Exception as exc:
+                db.rollback()
+                logger.error("Failed to recover interrupted jobs (%s)", type(exc).__name__)
         return recovered_count
 
     def shutdown(self, wait: bool = True) -> None:
-        """Shuts down background worker thread pool gracefully."""
-        self._executor.shutdown(wait=wait)
+        self._stop.set()
+        self._wake.set()
+        if self._dispatcher:
+            self._dispatcher.join(timeout=2)
+        self._executor.shutdown(wait=wait, cancel_futures=True)
 
     def _ensure_executor(self) -> None:
         if getattr(self._executor, "_shutdown", False):

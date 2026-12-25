@@ -44,23 +44,6 @@ def generate_research_intelligence(
             except Exception as e:
                 logger.warning(f"Failed to validate EvidenceChunk in intelligence agent: {e}")
 
-    # Fallback evidence from papers/summaries if registry was empty
-    if not parsed_evidence and papers:
-        for p in papers:
-            pid = p.get("paper_id") or p.get("id") or "paper_unknown"
-            title = p.get("title", "Untitled")
-            abstract = p.get("abstract") or p.get("summary") or ""
-            if abstract:
-                parsed_evidence.append(
-                    EvidenceChunk(
-                        evidence_id=f"E_{pid[:8]}",
-                        paper_id=pid,
-                        chunk_id=f"paper:{pid}:chunk:0_abs",
-                        text=abstract,
-                        title=title,
-                    )
-                )
-
     # Reconstruct typed ResearchClaim objects
     parsed_claims: List[ResearchClaim] = []
     for item in claims_data:
@@ -72,38 +55,7 @@ def generate_research_intelligence(
             except Exception as e:
                 logger.warning(f"Failed to validate ResearchClaim in intelligence agent: {e}")
 
-    # Fallback claims from paper summaries if claims list was empty
-    if not parsed_claims and summaries:
-        for idx, s in enumerate(summaries, 1):
-            findings = s.get("key_findings", [])
-            summary_text = s.get("summary", "")
-            title = s.get("title", "")
-            pid = s.get("paper_id") or s.get("id") or f"P{idx:03d}"
-            
-            matching_eids = [e.evidence_id for e in parsed_evidence if e.paper_id == pid] or (
-                [parsed_evidence[0].evidence_id] if parsed_evidence else []
-            )
-
-            if findings:
-                for f_idx, finding in enumerate(findings[:2], 1):
-                    parsed_claims.append(
-                        ResearchClaim(
-                            claim_id=f"C{len(parsed_claims)+1:03d}",
-                            claim_text=finding,
-                            evidence_ids=matching_eids[:1],
-                            source_paper_ids=[pid],
-                        )
-                    )
-            elif summary_text:
-                parsed_claims.append(
-                    ResearchClaim(
-                        claim_id=f"C{len(parsed_claims)+1:03d}",
-                        claim_text=summary_text[:200],
-                        evidence_ids=matching_eids[:1],
-                        source_paper_ids=[pid],
-                    )
-                )
-
+    # Never manufacture claims or assign unrelated evidence to a paper.
     engine = ResearchIntelligenceEngine()
     result = engine.analyze(
         query=query,

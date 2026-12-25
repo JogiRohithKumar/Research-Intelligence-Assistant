@@ -4,6 +4,9 @@ Communicates with arXiv API, parses Atom XML, and normalizes into NormalizedPape
 """
 
 import re
+from collections import OrderedDict
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
@@ -13,6 +16,7 @@ from app.core.config import get_settings
 from app.core.logging import logger
 from app.models.domain import NormalizedPaper
 from app.search.base import SearchProvider
+from app.search.query_planner import topical_terms
 
 
 class ArxivSearchProvider(SearchProvider):
@@ -21,7 +25,12 @@ class ArxivSearchProvider(SearchProvider):
     Handles XML parsing, metadata extraction, rate limits, and timeouts.
     """
 
-    BASE_URL = "http://export.arxiv.org/api/query"
+    _request_lock = threading.Lock()
+    _last_request = 0.0
+    _cache = OrderedDict()
+    _cache_ttl = 600
+    _cache_size = 128
+    BASE_URL = "https://export.arxiv.org/api/query"
     NAMESPACES = {
         "atom": "http://www.w3.org/2005/Atom",
         "arxiv": "http://arxiv.org/schemas/atom",
@@ -146,33 +155,32 @@ class ArxivSearchProvider(SearchProvider):
         if not trimmed:
             return []
 
-        # Build clean search query for arXiv
-        # Clean tokens to avoid malformed arXiv query syntax
-        safe_tokens = [
-            re.sub(r"[^\w\-]", "", t) for t in trimmed.split()
-            if len(re.sub(r"[^\w\-]", "", t)) > 1
-        ][:6]
-
+        # Keep all supplied application terms; use proper URL parameter encoding.
+        safe_tokens = topical_terms(trimmed)[:8]
         if not safe_tokens:
-            search_query = f"all:{urllib.parse.quote(trimmed)}"
-        else:
-            # Search both title and abstract for top tokens
-            sub_clauses = [f"(ti:{t}+OR+abs:{t})" for t in safe_tokens[:4]]
-            search_query = "+AND+".join(sub_clauses)
-
+            return []
+        search_query = " AND ".join(f"(ti:{t} OR abs:{t})" for t in safe_tokens)
         max_results = min(limit, self.settings.MAX_RESULTS_PER_PROVIDER)
-        url = f"{self.BASE_URL}?search_query={search_query}&start=0&max_results={max_results}"
+        params = {"search_query": search_query, "start": 0, "max_results": max_results,
+                  "sortBy": "relevance", "sortOrder": "descending"}
 
         headers = {
-            "User-Agent": f"ResearchIntelligenceAssistant/{self.settings.APP_VERSION} (Academic Rebuild; mailto:research@example.com)"
+            "User-Agent": f"ResearchIntelligenceAssistant/{self.settings.APP_VERSION}"
         }
 
         try:
-            response = requests.get(
-                url,
-                headers=headers,
-                timeout=self.settings.SEARCH_TIMEOUT_SECONDS
-            )
+            with self._request_lock:
+                cache_key = (search_query, max_results)
+                cached = self._cache.get(cache_key)
+                if cached and time.monotonic() - cached[0] < self._cache_ttl:
+                    self._cache.move_to_end(cache_key)
+                    return [paper.model_copy(deep=True) for paper in cached[1]]
+                wait = 3.0 - (time.monotonic() - type(self)._last_request)
+                if wait > 0:
+                    time.sleep(wait)
+                type(self)._last_request = time.monotonic()
+                response = requests.get(self.BASE_URL, params=params, headers=headers,
+                                        timeout=self.settings.SEARCH_TIMEOUT_SECONDS)
             response.raise_for_status()
             root = ET.fromstring(response.content)
         except requests.Timeout:
@@ -194,5 +202,11 @@ class ArxivSearchProvider(SearchProvider):
             if paper is not None:
                 papers.append(paper)
 
+        if papers:
+            with self._request_lock:
+                self._cache[cache_key] = (time.monotonic(), [paper.model_copy(deep=True) for paper in papers])
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._cache_size:
+                    self._cache.popitem(last=False)
         logger.info(f"ArXivProvider retrieved {len(papers)} papers for query: '{trimmed}'")
         return papers

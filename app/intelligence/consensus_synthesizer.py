@@ -76,32 +76,24 @@ class ConsensusSynthesizer:
                 ),
                 divergent_points=divergent or ["Conflicting directional outcomes observed across retrieved studies."],
                 evidence_strength=evidence_strength,
-                supporting_evidence_ids=all_eids[:5],
+                supporting_evidence_ids=list(dict.fromkeys(e for ct in contradictions if ct.is_genuine_contradiction for e in ct.evidence_ids)),
             )
 
-        # 3. Handle LIMITED, MODERATE, or STRONG evidence
-        consensus_status = "ESTABLISHED" if evidence_strength.rating == EvidenceStrengthRating.STRONG else "EMERGING"
-
-        try:
-            return self._llm_synthesize(
-                query=query,
-                findings=findings,
-                contradictions=contradictions,
-                comparisons=comparisons,
-                evidence_strength=evidence_strength,
-                consensus_status=consensus_status,
-                all_eids=all_eids,
-            )
-        except Exception as e:
-            logger.info(f"LLM consensus synthesis fallback: {e}")
-            return self._heuristic_synthesize(
-                query=query,
-                findings=findings,
-                contradictions=contradictions,
-                evidence_strength=evidence_strength,
-                consensus_status=consensus_status,
-                all_eids=all_eids,
-            )
+        # Use audited finding text directly. Never attach arbitrary evidence IDs.
+        supported = [f for f in findings if f.support_status.value == "SUPPORTED" and
+                     f.evidence_ids and all(eid in all_eids for eid in f.evidence_ids)]
+        if not supported:
+            return ConsensusSynthesis(consensus_status="INSUFFICIENT_EVIDENCE",
+                synthesis_statement="No audited finding establishes a collective answer.",
+                divergent_points=[], evidence_strength=evidence_strength, supporting_evidence_ids=[])
+        contrast_intro = ("The retrieved studies report contrasting, study-specific outcomes; "
+                          "a consistent advantage across settings has not been established. "
+                          if contradictions else "")
+        return ConsensusSynthesis(consensus_status="EMERGING",
+            synthesis_statement=contrast_intro + " ".join(f.finding_text for f in supported) + " These study-specific results do not establish a universal conclusion. Differences in tasks, metrics and experimental conditions must be considered; unresolved aspects remain open.",
+            divergent_points=[f"{c.topic}: {c.claim_a} versus {c.claim_b}. {'; '.join(c.possible_explanations)}" for c in contradictions],
+            evidence_strength=evidence_strength,
+            supporting_evidence_ids=list(dict.fromkeys(e for f in supported for e in f.evidence_ids)))
 
     def _llm_synthesize(
         self,

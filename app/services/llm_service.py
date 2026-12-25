@@ -6,6 +6,10 @@ and graceful multi-stage validation, sanitization, and retry fallback.
 
 import json
 import re
+from threading import local, Lock
+from contextvars import ContextVar
+from contextlib import contextmanager
+import time
 from typing import Any, Dict, Optional, Type, TypeVar
 from pydantic import BaseModel, ValidationError
 
@@ -15,16 +19,70 @@ from google.genai import types
 from app.core.config import get_settings
 from app.core.exceptions import LLMGenerationError, LLMValidationError
 from app.core.logging import logger
+from app.core.metrics import metrics
 
 T = TypeVar("T", bound=BaseModel)
+
+
+_clients = local()
+_circuit_lock = Lock()
+_cooldowns = {}
+_job_budget = ContextVar("llm_job_budget", default=None)
+
+
+@contextmanager
+def research_provider_budget(max_calls: int, timeout_seconds: float):
+    budget = {"remaining": max_calls, "deadline": time.monotonic() + timeout_seconds, "lock": Lock()}
+    token = _job_budget.set(budget)
+    try:
+        yield
+    finally:
+        _job_budget.reset(token)
+
+
+def _consume_budget():
+    budget = _job_budget.get()
+    if budget is None:
+        return
+    with budget["lock"]:
+        if budget["remaining"] <= 0 or time.monotonic() >= budget["deadline"]:
+            raise LLMGenerationError("Research provider budget exhausted.")
+        budget["remaining"] -= 1
+
+
+def _check_circuit(model):
+    with _circuit_lock:
+        remaining = _cooldowns.get(model, 0) - time.monotonic()
+    if remaining > 0:
+        raise LLMGenerationError("Model provider temporarily unavailable; retry later.")
+
+
+def _record_provider_failure(model, err):
+    code = str(getattr(err, "code", ""))
+    message = str(err)
+    if code == "429" or "RESOURCE_EXHAUSTED" in message:
+        delay = 60
+    elif code in {"401", "403", "404"}:
+        delay = 300
+    elif code in {"500", "502", "503", "504"} or "timeout" in type(err).__name__.lower():
+        delay = 20
+    else:
+        return False
+    metrics.record_provider_failure("gemini", code or type(err).__name__)
+    with _circuit_lock:
+        _cooldowns[model] = max(_cooldowns.get(model, 0), time.monotonic() + delay)
+    return True
+
 
 
 def get_genai_client() -> genai.Client:
     """Instantiate a Google GenAI client from centralized settings."""
     settings = get_settings()
-    if settings.GEMINI_API_KEY:
-        return genai.Client(api_key=settings.GEMINI_API_KEY)
-    return genai.Client()
+    if not settings.GEMINI_API_KEY:
+        raise LLMGenerationError("Gemini API key is not configured")
+    if not getattr(_clients, "client", None):
+        _clients.client = genai.Client(api_key=settings.GEMINI_API_KEY, http_options=types.HttpOptions(timeout=20000))
+    return _clients.client
 
 
 def sanitize_raw_json(text: str) -> str:
@@ -79,7 +137,7 @@ def generate_structured_output(
     prompt: str,
     schema: Type[T],
     system_instruction: Optional[str] = None,
-    max_retries: int = 2,
+    max_retries: int = 1,
     model: Optional[str] = None,
 ) -> T:
     """
@@ -88,6 +146,7 @@ def generate_structured_output(
     """
     settings = get_settings()
     target_model = model or settings.GEMINI_MODEL
+    _check_circuit(target_model)
     client = get_genai_client()
 
     current_prompt = prompt
@@ -104,6 +163,7 @@ def generate_structured_output(
             if system_instruction:
                 config.system_instruction = system_instruction
 
+            _consume_budget()
             response = client.models.generate_content(
                 model=target_model,
                 contents=current_prompt,
@@ -150,14 +210,15 @@ def generate_structured_output(
                 )
 
         except Exception as e:
-            logger.error(f"LLM API invocation error on attempt {attempt + 1}: {e}")
+            logger.error("LLM API invocation failed on attempt %s (%s, HTTP=%s)", attempt + 1, type(e).__name__, str(getattr(e, "code", "unknown"))[:12])
             last_error = e
-            err_msg = str(e)
-            if "RESOURCE_EXHAUSTED" in err_msg or "429" in err_msg:
+            if isinstance(e, LLMGenerationError) or _record_provider_failure(target_model, e) or str(getattr(e, "code", "")) == "400":
                 break
+            if attempt < max_retries:
+                time.sleep(1.0)
 
     raise LLMValidationError(
-        f"Failed to generate valid structured output for schema '{schema.__name__}' after {max_retries + 1} attempts. Last error: {last_error}"
+        f"Failed to generate valid structured output for schema '{schema.__name__}' after bounded attempts ({type(last_error).__name__})"
     )
 
 
@@ -169,6 +230,7 @@ def generate_text(
     """Generates freeform text using the Gemini model."""
     settings = get_settings()
     target_model = model or settings.GEMINI_MODEL
+    _check_circuit(target_model)
     client = get_genai_client()
 
     config = types.GenerateContentConfig(
@@ -179,6 +241,7 @@ def generate_text(
         config.system_instruction = system_instruction
 
     try:
+        _consume_budget()
         response = client.models.generate_content(
             model=target_model,
             contents=prompt,
@@ -186,5 +249,6 @@ def generate_text(
         )
         return (response.text or "").strip()
     except Exception as e:
-        logger.error(f"Text generation failed: {e}")
-        raise LLMGenerationError(f"LLM text generation failed: {e}") from e
+        _record_provider_failure(target_model, e)
+        logger.error("Text generation failed (%s)", type(e).__name__)
+        raise LLMGenerationError("Model text generation failed.") from None

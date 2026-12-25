@@ -109,8 +109,8 @@ Evidence Excerpts:
         findings: List[ResearchGapFinding] = []
         for i, item in enumerate(response.gaps, 1):
             valid_eids = [eid for eid in item.cited_evidence_ids if eid in self.evidence_by_id]
-            if not valid_eids and self.evidence_by_id:
-                valid_eids = list(self.evidence_by_id.keys())[:2]
+            if not valid_eids or not set(item.affected_papers).issubset({self.evidence_by_id[e].paper_id for e in valid_eids}):
+                continue
 
             desc = item.description.strip()
             if not desc.startswith("Within the retrieved literature"):
@@ -149,7 +149,7 @@ Evidence Excerpts:
                         category=ResearchGapCategory.GENERALIZATION_GAP,
                         description=f"Within the retrieved literature, Paper '{c.paper_id}' identifies limitations regarding: {c.limitations}.",
                         affected_papers=[c.paper_id],
-                        supporting_evidence_ids=c.evidence_ids[:2] or list(self.evidence_by_id.keys())[:2],
+                        supporting_evidence_ids=c.evidence_ids,
                         reasoning="Direct author-reported constraint documented in study excerpt.",
                     )
                 )
@@ -164,7 +164,7 @@ Evidence Excerpts:
                     category=ResearchGapCategory.DATASET_GAP,
                     description=f"Within the retrieved literature, evaluations are concentrated on dataset '{ds}', with limited cross-domain benchmarking.",
                     affected_papers=all_paper_ids,
-                    supporting_evidence_ids=list(self.evidence_by_id.keys())[:2],
+                    supporting_evidence_ids=list(dict.fromkeys(e for c in comparisons for e in c.evidence_ids)),
                     reasoning=f"All retrieved studies reporting dataset specifications evaluated on the single corpus '{ds}'.",
                 )
             )
@@ -178,7 +178,7 @@ Evidence Excerpts:
                     category=ResearchGapCategory.COMPARISON_GAP,
                     description="Within the retrieved literature, explicit comparative baselines against alternative architectures are sparsely documented.",
                     affected_papers=all_paper_ids,
-                    supporting_evidence_ids=list(self.evidence_by_id.keys())[:2],
+                    supporting_evidence_ids=list(dict.fromkeys(e for c in comparisons for e in c.evidence_ids)),
                     reasoning="None of the retrieved study excerpts contain formal baseline or control group specifications.",
                 )
             )
@@ -190,8 +190,8 @@ Evidence Excerpts:
                     gap_id="G001",
                     category=ResearchGapCategory.EVIDENCE_GAP,
                     description="Within the retrieved literature, broader multi-corpus validation is required to establish generalizability.",
-                    affected_papers=all_paper_ids[:2],
-                    supporting_evidence_ids=list(self.evidence_by_id.keys())[:2],
+                    affected_papers=all_paper_ids,
+                    supporting_evidence_ids=list(dict.fromkeys(e for c in comparisons for e in c.evidence_ids)),
                     reasoning="The retrieved evidence base is bounded by candidate literature and warrants systematic empirical expansion.",
                 )
             )

@@ -31,8 +31,8 @@ class Settings(BaseSettings):
 
     # LLM Settings (Google Gemini)
     GEMINI_API_KEY: Optional[str] = None
-    GEMINI_MODEL: str = "gemini-2.5-flash"
-    GEMINI_FAST_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_FAST_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
     LLM_TEMPERATURE: float = 0.2
     LLM_MAX_OUTPUT_TOKENS: int = 4096
@@ -64,7 +64,9 @@ class Settings(BaseSettings):
     RATE_LIMIT_RESEARCH: str = "5/minute"
     RATE_LIMIT_STATUS: str = "60/minute"
     MAX_CONCURRENT_RESEARCH_JOBS_PER_USER: int = 2
-    MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL: int = 10
+    MAX_CONCURRENT_RESEARCH_JOBS_GLOBAL: int = Field(default=2, ge=1, le=8)
+    MAX_QUEUED_RESEARCH_JOBS: int = Field(default=8, ge=1, le=100)
+    JOB_STALE_GRACE_SECONDS: int = Field(default=600, ge=300)
     MAX_RESEARCH_TIMEOUT_SECONDS: int = 300
     MAX_REQUEST_BODY_BYTES: int = 1024 * 1024  # 1MB limit
 
@@ -80,11 +82,11 @@ class Settings(BaseSettings):
     CORS_ORIGIN_REGEX: Optional[str] = r"https://multi-agent-research-assistant-.*\.vercel\.app"
 
     # Search & Retrieval Configuration (Stage 2)
-    MAX_SEARCH_VARIANTS: int = 3
+    MAX_SEARCH_VARIANTS: int = 1
     MAX_RESULTS_PER_PROVIDER: int = 15
     MAX_TOTAL_CANDIDATES: int = 30
     MAX_FINAL_RETRIEVAL_PAPERS: int = 5
-    SEARCH_TIMEOUT_SECONDS: int = 25
+    SEARCH_TIMEOUT_SECONDS: int = 12
     RETRIEVAL_TOP_K: int = 5
     CHUNK_SIZE: int = 800
     CHUNK_OVERLAP: int = 150
@@ -99,7 +101,7 @@ class Settings(BaseSettings):
 
     # Agentic Research Loop Configuration (Stage 5)
     ENABLE_AGENTIC_LOOP: bool = True
-    MAX_RESEARCH_LOOP_ITERATIONS: int = 3
+    MAX_RESEARCH_LOOP_ITERATIONS: int = 2
     MAX_SEARCHES_PER_ITERATION: int = 2
     MAX_CUMULATIVE_PAPERS: int = 20
     MAX_CUMULATIVE_EVIDENCE_CHUNKS: int = 25

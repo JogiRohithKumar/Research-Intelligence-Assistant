@@ -36,7 +36,7 @@ class ActionableGapAnalyzer:
         # 1. Gaps from genuine contradictions in literature
         contradictions = intelligence.get("contradictions", [])
         for c in contradictions:
-            if c.get("is_genuine_contradiction") or str(c.get("contradiction_type", "")).upper() == "DIRECT_RESULT_CONFLICT":
+            if c.get("is_genuine_contradiction") or str(getattr(c.get("contradiction_type"), "value", c.get("contradiction_type", ""))).upper() == "DIRECT_RESULT_CONFLICT":
                 topic = c.get("topic", "divergent findings")
                 claim_a = c.get("claim_a", "")
                 claim_b = c.get("claim_b", "")
@@ -64,7 +64,7 @@ class ActionableGapAnalyzer:
 
         # 2. Gaps from unsupported claims in grounded synthesis
         for c in claims:
-            status = str(c.get("support_status", "UNSUPPORTED")).upper()
+            status = str(getattr(c.get("support_status"), "value", c.get("support_status", "UNSUPPORTED"))).upper()
             if status in ("UNSUPPORTED", "INSUFFICIENT_EVIDENCE"):
                 claim_text = c.get("claim_text", "")
                 desc = f"Hypothesized proposition lacks empirical evidence in retrieved literature: '{claim_text}'"
@@ -89,7 +89,7 @@ class ActionableGapAnalyzer:
             g_desc = g.get("description", "")
             if g_desc and g_desc not in seen_descriptions:
                 seen_descriptions.add(g_desc)
-                cat = str(g.get("category", "EVIDENCE_GAP")).upper()
+                cat = str(getattr(g.get("category"), "value", g.get("category", "EVIDENCE_GAP"))).upper()
                 sev = "HIGH" if cat in ("POPULATION_GAP", "DATASET_GAP") else "MEDIUM"
                 actionable_gaps.append(
                     ActionableResearchGap(

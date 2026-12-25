@@ -10,7 +10,9 @@ langgraph
 langgraph-checkpoint-sqlite
 langgraph-checkpoint-postgres
 psycopg-pool
-chromadb
+chromadb==1.5.9
+# Chroma's ONNX embedding adapter uses Tokenizer.enable_truncation.
+tokenizers==0.22.2
 pydantic
 pydantic-settings
 requests

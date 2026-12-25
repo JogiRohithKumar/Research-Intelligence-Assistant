@@ -40,6 +40,7 @@ def get_checkpointer() -> BaseCheckpointSaver:
                 db_url
                 .replace("postgresql+psycopg2://", "postgresql://")
                 .replace("postgresql+asyncpg://", "postgresql://")
+                .replace("postgresql+psycopg://", "postgresql://")
             )
 
             if _pool is None or _pool.closed:
@@ -50,6 +51,7 @@ def get_checkpointer() -> BaseCheckpointSaver:
                 kwargs={
                     "autocommit": True,
                     "prepare_threshold": 0,
+                    "connect_timeout": 10,
                 },
                 open=True
             )
@@ -61,19 +63,19 @@ def get_checkpointer() -> BaseCheckpointSaver:
             return saver
         except Exception as err:
             if is_prod:
-                logger.critical(f"FATAL: Production LangGraph PostgreSQL checkpointer failed to connect: {err}")
+                logger.critical("Production LangGraph PostgreSQL checkpointer failed (%s).", type(err).__name__)
                 raise DatabaseError(
-                    f"Production LangGraph PostgreSQL checkpointer failed to connect to '{db_url}'. "
-                    f"Silent fallback to SQLite is strictly forbidden in production: {err}"
-                )
+                    "Production LangGraph PostgreSQL checkpointer connection failed. "
+                    "SQLite fallback is forbidden in production."
+                ) from None
             if settings.DATABASE_FALLBACK_SQLITE:
                 logger.warning(
-                    f"[DEV FALLBACK ONLY] PostgreSQL checkpointer connection failed ({err}). "
+                    "[DEV FALLBACK ONLY] PostgreSQL checkpointer connection failed. "
                     f"Falling back to local SQLite checkpointer at: {settings.SQLITE_DB_PATH}"
                 )
                 conn = sqlite3.connect(str(settings.SQLITE_DB_PATH), check_same_thread=False)
                 return SqliteSaver(conn)
-            raise DatabaseError(f"PostgreSQL checkpointer connection failed: {err}")
+            raise DatabaseError("PostgreSQL checkpointer connection failed.") from None
 
     # 2. Explicit SQLite Checkpoint Backend
     if "sqlite" in db_url.lower():
@@ -82,12 +84,12 @@ def get_checkpointer() -> BaseCheckpointSaver:
                 "SQLite is strictly forbidden as production checkpointer backend. "
                 "Configure a valid PostgreSQL DATABASE_URL."
             )
-        logger.warning(f"[DEV ONLY] Initializing LangGraph checkpointer with SQLite at: {settings.SQLITE_DB_PATH}")
+        logger.warning("[DEV ONLY] Initializing LangGraph checkpointer with SQLite.")
         conn = sqlite3.connect(str(settings.SQLITE_DB_PATH), check_same_thread=False)
         return SqliteSaver(conn)
 
     # 3. Unsupported Dialect
-    raise ConfigurationError(f"Unsupported database scheme for checkpointer in: '{db_url}'")
+    raise ConfigurationError("Unsupported database scheme for checkpointer.")
 
 
 # Canonical checkpointer instance for graph compilation

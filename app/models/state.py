@@ -57,6 +57,7 @@ class ResearchState(TypedDict):
     # Session & Query Context
     thread_id: str
     query: str
+    search_query: Optional[str]
     retry_count: int
     execution_status: str
 
@@ -66,8 +67,10 @@ class ResearchState(TypedDict):
     papers: List[Dict[str, Any]]
     retrieved_documents: List[Dict[str, Any]]
     evidence_registry: List[Dict[str, Any]]
+    new_evidence_count: int
     claims: List[Dict[str, Any]]
     grounded_summary: str
+    insufficient_evidence_aspects: List[str]
     citation_verification: Optional[Dict[str, Any]]
     grounding_status: str
     summaries: List[Dict[str, Any]]

@@ -7,6 +7,7 @@ and prevents semantic drift into unrelated domains.
 import re
 from typing import List, Set, Tuple
 from app.core.logging import logger
+from app.search.query_planner import topical_terms, scope_terms
 
 # Academic and grammatical stop words to ignore during topical concept extraction
 STOP_WORDS: Set[str] = {
@@ -28,19 +29,10 @@ class QueryDriftGuard:
 
     def extract_keywords(self, text: str) -> Set[str]:
         """Extracts significant lowercase alphanumeric tokens, stripping stop words."""
-        tokens = re.findall(r"\b[a-zA-Z0-9_-]{3,}\b", text.lower())
-        return {t for t in tokens if t not in STOP_WORDS}
+        return set(topical_terms(text))
 
     def extract_keywords_ordered(self, text: str) -> List[str]:
-        """Extracts significant lowercase alphanumeric tokens preserving order, stripping stop words."""
-        tokens = re.findall(r"\b[a-zA-Z0-9_-]{3,}\b", text.lower())
-        seen = set()
-        ordered = []
-        for t in tokens:
-            if t not in STOP_WORDS and t not in seen:
-                seen.add(t)
-                ordered.append(t)
-        return ordered
+        return topical_terms(text)
 
     def check_drift(self, parent_query: str, proposed_query: str) -> Tuple[bool, float, str]:
         """
@@ -66,7 +58,7 @@ class QueryDriftGuard:
             return True, overlap_ratio, msg
 
         # If overlap is below 20% on multi-term queries and shared is only 1 token
-        if len(parent_keywords) >= 4 and len(shared_keywords) < 2 and overlap_ratio < 0.25:
+        if overlap_ratio < 0.60 or not set(scope_terms(parent_query)).issubset(proposed_keywords):
             msg = (
                 f"Potential query drift: Low anchor retention ({overlap_ratio:.2f}) "
                 f"between '{parent_query}' and '{proposed_query}'."
@@ -84,7 +76,7 @@ class QueryDriftGuard:
         clean_concepts = [c.strip() for c in target_concepts if c.strip() and c.strip().lower() not in STOP_WORDS]
 
         # Build anchored query
-        core_parent = " ".join(parent_keywords[:5])
+        core_parent = " ".join(parent_keywords)
         core_gap = " ".join(clean_concepts[:3])
 
         anchored = f"{core_parent} {core_gap}".strip()

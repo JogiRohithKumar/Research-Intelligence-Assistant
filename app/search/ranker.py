@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, List, Optional, Set
 from app.core.logging import logger
 from app.models.domain import NormalizedPaper, SearchPlan
+from app.search.query_planner import topical_terms, scope_terms, has_scope_phrase, comparison_anchors
 
 # Standard domain-agnostic English stop words
 STOP_WORDS: Set[str] = {
@@ -49,8 +50,8 @@ class QueryRanker:
         Calculates explainable query-dependent relevance score between 0.0 and 1.0,
         and sets paper.ranking_explanation.
         """
-        query_text = plan.primary_query or plan.original_query
-        query_tokens = self._tokenize(query_text)
+        query_text = plan.original_query or plan.primary_query
+        query_tokens = topical_terms(query_text)
 
         # Fallback to normalized query tokens if query_text has few tokens
         if len(query_tokens) < 2 and plan.normalized_query:
@@ -61,8 +62,36 @@ class QueryRanker:
             paper.ranking_explanation = "neutral_relevance: no informative query tokens"
             return 0.5
 
-        title_tokens = set(self._tokenize(paper.title))
-        abstract_tokens = set(self._tokenize(paper.abstract))
+        title_tokens = set(topical_terms(paper.title))
+        abstract_tokens = set(topical_terms(paper.abstract))
+        matched = set(query_tokens) & (title_tokens | abstract_tokens)
+        scope_list = scope_terms(query_text)
+        scope = set(scope_list)
+        anchors = set(comparison_anchors(query_text))
+        title_scoped = has_scope_phrase(paper.title, scope_list)
+        # Abstract-only scope must occur in a sentence reporting the study's own
+        # objective/method/result, rather than an introductory historical reference.
+        substantive_scope = any(
+            has_scope_phrase(sentence, scope_list)
+            and re.search(r"\b(?:we|our|this (?:study|work|paper)|evaluat\w*|experiment\w*|result\w*|compar\w*|benchmark\w*|test\w*)\b", sentence, re.I)
+            for sentence in re.split(r"(?<=[.!?])\s+", paper.abstract)
+        )
+        if scope and not title_scoped and not substantive_scope:
+            paper.relevance_score = 0.0
+            paper.ranking_explanation = "rejected: application scope is incidental or absent"
+            return 0.0
+        if anchors and not anchors.issubset(matched):
+            paper.relevance_score = 0.0
+            paper.ranking_explanation = "rejected: one side of the requested comparison is missing"
+            return 0.0
+        methods = set(query_tokens) - scope
+        if (not scope.issubset(matched) or
+                (methods and not (matched & methods)) or
+                len(matched) < min(len(query_tokens), 2) or
+                len(matched) / len(query_tokens) < 0.35):
+            paper.relevance_score = 0.0
+            paper.ranking_explanation = 'rejected: insufficient original-query or application-scope overlap'
+            return 0.0
         title_lower = paper.title.lower()
 
         # 1. Exact phrase match in title (high precision signal)
@@ -118,6 +147,7 @@ class QueryRanker:
 
         raw_score = (
             title_score +
+            (0.12 if scope and title_scoped else 0.0) +
             abstract_score +
             concept_score +
             exact_phrase_bonus +

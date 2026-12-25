@@ -5,6 +5,7 @@ Provides deterministic upsert and enriched metadata storage with ChromaDB.
 
 import hashlib
 import re
+import threading
 from typing import Any, Dict, List, Optional, Union
 import chromadb
 
@@ -15,16 +16,18 @@ from app.rag.chunker import chunk_document
 
 _client = None
 _collection = None
+_collection_lock = threading.Lock()
 
 
 def get_vector_collection():
     """Initializes and returns the ChromaDB persistent collection."""
     global _client, _collection
-    if _collection is None:
-        settings = get_settings()
-        settings.ensure_directories()
-        _client = chromadb.PersistentClient(path=str(settings.CHROMA_PERSIST_DIRECTORY))
-        _collection = _client.get_or_create_collection(name=settings.CHROMA_COLLECTION_NAME)
+    with _collection_lock:
+        if _collection is None:
+            settings = get_settings()
+            settings.ensure_directories()
+            _client = chromadb.PersistentClient(path=str(settings.CHROMA_PERSIST_DIRECTORY))
+            _collection = _client.get_or_create_collection(name=settings.CHROMA_COLLECTION_NAME)
     return _collection
 
 
@@ -121,11 +124,15 @@ def store_papers(papers: List[Union[Dict[str, Any], NormalizedPaper]]) -> int:
             })
 
         if ids:
-            target_collection.upsert(
-                ids=ids,
-                documents=documents,
-                metadatas=metadatas
-            )
+            with _collection_lock:
+                existing = set(target_collection.get(ids=ids, include=[])["ids"])
+                missing = [i for i, cid in enumerate(ids) if cid not in existing]
+                if missing:
+                    target_collection.upsert(
+                        ids=[ids[i] for i in missing],
+                        documents=[documents[i] for i in missing],
+                        metadatas=[metadatas[i] for i in missing],
+                    )
             total_stored += len(ids)
 
     logger.info(f"Upserted {total_stored} chunks across {len(papers)} papers into ChromaDB")

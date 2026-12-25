@@ -50,7 +50,7 @@ class EvidenceSufficiencyEvaluator:
         unanswered_subquestions: List[str] = []
 
         for c in claims:
-            status = str(c.get("support_status", "UNSUPPORTED")).upper()
+            status = str(getattr(c.get("support_status"), "value", c.get("support_status", "UNSUPPORTED"))).upper()
             if status == "SUPPORTED":
                 supported_claim_count += 1
             elif status == "PARTIALLY_SUPPORTED":
@@ -71,7 +71,7 @@ class EvidenceSufficiencyEvaluator:
         contradictions = intelligence.get("contradictions", [])
         direct_conflicts = [
             c for c in contradictions
-            if c.get("is_genuine_contradiction") or str(c.get("contradiction_type", "")).upper() == "DIRECT_RESULT_CONFLICT"
+            if c.get("is_genuine_contradiction") or str(getattr(c.get("contradiction_type"), "value", c.get("contradiction_type", ""))).upper() == "DIRECT_RESULT_CONFLICT"
         ]
         has_unresolved_contradictions = len(direct_conflicts) > 0
 
@@ -148,7 +148,7 @@ class EvidenceSufficiencyEvaluator:
 
         # 2. Conflicted
         if has_conflicts:
-            strength_rating = str(evidence_strength.get("rating", "") if evidence_strength else "").upper()
+            strength_rating = str(getattr((evidence_strength or {}).get("rating"), "value", (evidence_strength or {}).get("rating", ""))).upper()
             return (
                 SufficiencyStatus.CONFLICTED,
                 f"Retrieved literature contains direct empirical contradictions (strength={strength_rating or 'MIXED'})."
@@ -167,16 +167,17 @@ class EvidenceSufficiencyEvaluator:
                 f"Retrieved corpus is too sparse ({paper_count} papers, {evidence_count} evidence chunks) to establish a cross-study consensus."
             )
 
-        if supported_count == 0 and unsupported_count > 0:
+        if supported_count == 0:
             return (
                 SufficiencyStatus.INSUFFICIENT,
-                f"All {unsupported_count} claims remain unsupported by current evidence."
+                "No fully supported claims are available."
             )
 
         # 4. Partially Sufficient
         high_severity_gaps = [g for g in actionable_gaps if g.severity == "HIGH"]
-        if high_severity_gaps or unsupported_count > 0 or paper_count < 3:
-            reasons = []
+        limited = (evidence_strength or {}).get("rating") in ("LIMITED", "INSUFFICIENT")
+        if high_severity_gaps or unsupported_count > 0 or paper_count < 3 or limited:
+            reasons = ["limited evidence strength"] if limited else []
             if high_severity_gaps:
                 reasons.append(f"{len(high_severity_gaps)} high-severity literature gaps")
             if unsupported_count > 0:

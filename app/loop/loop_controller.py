@@ -146,9 +146,9 @@ class ResearchLoopController:
         )
 
         # Count claim statuses
-        supported_cnt = sum(1 for c in claims if str(c.get("support_status", "")).upper() == "SUPPORTED")
-        partially_cnt = sum(1 for c in claims if str(c.get("support_status", "")).upper() == "PARTIALLY_SUPPORTED")
-        unsupported_cnt = sum(1 for c in claims if str(c.get("support_status", "")).upper() in ("UNSUPPORTED", "INSUFFICIENT_EVIDENCE"))
+        supported_cnt = sum(1 for c in claims if str(getattr(c.get("support_status"), "value", c.get("support_status", ""))).upper() == "SUPPORTED")
+        partially_cnt = sum(1 for c in claims if str(getattr(c.get("support_status"), "value", c.get("support_status", ""))).upper() == "PARTIALLY_SUPPORTED")
+        unsupported_cnt = sum(1 for c in claims if str(getattr(c.get("support_status"), "value", c.get("support_status", ""))).upper() in ("UNSUPPORTED", "INSUFFICIENT_EVIDENCE"))
 
         # 4. Construct ResearchIteration audit object
         iteration_record = ResearchIteration(

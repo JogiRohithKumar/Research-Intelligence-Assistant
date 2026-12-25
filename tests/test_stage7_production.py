@@ -242,9 +242,10 @@ class TestStage7ProductionEngineering(unittest.TestCase):
         self.db.add(job_b)
         self.db.commit()
 
-        # User A attempts to stream User B's job events via query token
+        # User A attempts to stream User B's job events using a bearer header
         res = self.client.get(
-            f"/jobs/{job_b_id}/stream?token={self.token_a}"
+            f"/jobs/{job_b_id}/stream",
+            headers={"Authorization": f"Bearer {self.token_a}"}
         )
         self.assertEqual(res.status_code, 403)
 
@@ -367,6 +368,7 @@ class TestStage7ProductionEngineering(unittest.TestCase):
                 "new_evidence_count": 4,
                 "sufficiency_status": "SUFFICIENT"
             }],
+            "execution_status": "completed",
             "report": "Mock research report"
         }
 
@@ -405,6 +407,7 @@ class TestStage7ProductionEngineering(unittest.TestCase):
             "claims": [],
             "citations": [],
             "iterations_history": [],
+            "execution_status": "completed",
             "report": "Mock report"
         }
 

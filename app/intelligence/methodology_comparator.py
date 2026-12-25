@@ -81,7 +81,7 @@ Available Evidence Excerpts:
             # Reconcile cited evidence IDs with actual evidence chunks
             valid_eids = [eid for eid in extraction.cited_evidence_ids if eid in evidence_ids]
             if not valid_eids:
-                valid_eids = evidence_ids[:3]
+                return self._heuristic_extraction(paper_id, paper_title, evidence_chunks)
 
             return PaperComparison(
                 paper_id=paper_id,
@@ -112,63 +112,36 @@ Available Evidence Excerpts:
         Deterministic keyword-based methodology extraction without LLM.
         Leaves unstated dimensions strictly as None.
         """
-        combined_text = " ".join(c.text for c in evidence_chunks)
-        eids = [c.evidence_id for c in evidence_chunks]
-
-        # Dataset detection
-        dataset_match = re.search(
-            r"(?:dataset|benchmark|corpus|evaluated on|tested on)\s+([A-Z0-9][A-Za-z0-9_\-\s]{2,30}?)(?=[.,;\n]|\s+(?:dataset|with|and|using))",
-            combined_text,
-            re.IGNORECASE
-        )
-        dataset = dataset_match.group(0).strip() if dataset_match else None
-
-        # Sample size / parameter detection
-        sample_match = re.search(
-            r"(?:sample size of|n\s*=\s*|\b\d+(?:,\d+)?\s*(?:participants|patients|subjects|examples|instances|samples|tokens|parameters))",
-            combined_text,
-            re.IGNORECASE
-        )
-        sample_size = sample_match.group(0).strip() if sample_match else None
-
-        # Metric detection
-        metric_match = re.search(
-            r"(?:accuracy|f1[\s-]score|bleu|rouge|precision|recall|auc|loss|perplexity|latency|throughput)\s*(?:of|is|was|:)?\s*(\d+(?:\.\d+)?%?)?",
-            combined_text,
-            re.IGNORECASE
-        )
-        metrics = metric_match.group(0).strip() if metric_match else None
-
-        # Method / Intervention detection
-        method_match = re.search(
-            r"(?:we propose|we introduce|we present|method called|framework called|model called)\s+([A-Za-z0-9_\-\s]{3,40}?)(?=[.,;]|\s+(?:which|that|for))",
-            combined_text,
-            re.IGNORECASE
-        )
-        intervention = method_match.group(0).strip() if method_match else None
-
-        # Limitations detection
-        limit_match = re.search(
-            r"(?:limitation|drawback|constrained by|future work|fails to|bottleneck)\s+([^.;\n]{10,80})",
-            combined_text,
-            re.IGNORECASE
-        )
-        limitations = limit_match.group(0).strip() if limit_match else None
-
+        # Select full source sentences rather than inventing a dataset name or
+        # reporting a bare number detached from the experiment.
+        sentences = []
+        for c in evidence_chunks:
+            for match in re.split(r"(?<=[.!?])\s+(?=[A-Z])", c.text.strip()):
+                if len(match) >= 15:
+                    sentences.append((c.evidence_id, match))
+        selected = []
+        def pick(pattern, limit=1):
+            matches = []
+            for eid, sentence in sentences:
+                if re.search(pattern, sentence, re.I) and sentence not in matches:
+                    matches.append(sentence)
+                    selected.append(eid)
+                    if len(matches) == limit:
+                        break
+            return " ".join(matches) if matches else None
+        dataset = pick(r"\b(?:dataset|corpus|benchmark|evaluated on|tested on)\b")
+        sample = pick(r"\b\d[\d,.]*\s*(?:participants|patients|subjects|examples|instances|samples|questions|tokens|parameters)\b")
+        method = pick(r"\b(?:we propose|we introduce|we present|framework|methodology)\b")
+        metrics = pick(r"\b(?:accuracy|f1|bleu|rouge|precision|recall|auc|loss|perplexity|latency|throughput|hallucinat\w*|speedup)\b", 2)
+        outcomes = pick(r"\b(?:results show|we find|outperform\w*|achieve\w*|improvement\w*|hallucinat\w*|fails? to)\b", 2)
+        evaluation = pick(r"\b(?:zero-shot|few-shot|randomized|cross-validation|evaluation methodology|test set)\b")
+        limitations = pick(r"\b(?:limitation\w*|drawback\w*|constrained by|future work|fails? to|bottleneck|not necessarily|underexplored)\b")
+        baseline = pick(r"\b(?:baseline|control group|compared with|compared to|outperform\w*|versus)\b")
         return PaperComparison(
-            paper_id=paper_id,
-            paper_title=paper_title,
-            research_question=None,
-            population=None,
-            dataset=dataset,
-            sample_size=sample_size,
-            intervention_or_method=intervention,
-            baseline_or_control=None,
-            outcomes=metrics,
-            metrics=metrics,
-            evaluation_method=None,
-            limitations=limitations,
-            evidence_ids=eids[:3]
+            paper_id=paper_id, paper_title=paper_title, dataset=dataset,
+            sample_size=sample, intervention_or_method=method, baseline_or_control=baseline,
+            outcomes=outcomes, metrics=metrics, evaluation_method=evaluation,
+            limitations=limitations, evidence_ids=list(dict.fromkeys(selected)),
         )
 
     def compare_papers(
@@ -189,21 +162,8 @@ Available Evidence Excerpts:
             pid = paper.get("paper_id") or paper.get("id") or ""
             title = paper.get("title", "Untitled")
             chunks = chunks_by_paper.get(pid, [])
-            if not chunks:
-                # If no direct vector chunks, use abstract if present
-                abstract = paper.get("abstract", "")
-                if abstract and pid:
-                    dummy_chunk = EvidenceChunk(
-                        evidence_id=f"E_{pid[:8]}",
-                        paper_id=pid,
-                        chunk_id=f"paper:{pid}:chunk:0_abs",
-                        text=abstract,
-                        title=title
-                    )
-                    chunks = [dummy_chunk]
-
             if pid and chunks:
-                comp = self.extract_paper_methodology(pid, title, chunks)
+                comp = self._heuristic_extraction(pid, title, chunks)
                 comparisons.append(comp)
 
         return comparisons

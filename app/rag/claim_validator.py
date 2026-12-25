@@ -167,11 +167,6 @@ class CitationVerifier:
         """
         Executes full citation and quote integrity verification across all claims.
         """
-        validator = ClaimEvidenceValidator()
-        for c in claims:
-            validator.validate_claim(c, registry)
-
-        all_quote_failures: List[Dict[str, str]] = []
         total_citations = sum(len(c.evidence_ids) for c in claims)
         valid_citations = sum(
             len([eid for eid in c.evidence_ids if registry.has(eid)])
@@ -179,17 +174,21 @@ class CitationVerifier:
         )
         invalid_citations = total_citations - valid_citations
 
-        # Verify quote integrity across all claims
+        # Count original references and verify quotes before validator can clear them.
+        validator = ClaimEvidenceValidator()
+        all_quote_failures: List[Dict[str, str]] = []
         for claim in claims:
             quote_fails = self.verify_quote_integrity(claim, registry)
+            validator.validate_claim(claim, registry)
             if quote_fails:
                 all_quote_failures.extend(quote_fails)
-                claim.support_status = ClaimSupportStatus.PARTIALLY_SUPPORTED
+                if claim.support_status == ClaimSupportStatus.SUPPORTED:
+                    claim.support_status = ClaimSupportStatus.PARTIALLY_SUPPORTED
                 if "unverified or paraphrased quotation" not in claim.confidence_rationale:
                     claim.confidence_rationale += " Caveat: Contains unverified or paraphrased quotation."
 
         supported = [c for c in claims if c.support_status == ClaimSupportStatus.SUPPORTED]
-        unsupported = [c for c in claims if c.support_status == ClaimSupportStatus.UNSUPPORTED]
+        unsupported = [c for c in claims if c.support_status in (ClaimSupportStatus.UNSUPPORTED, ClaimSupportStatus.INSUFFICIENT_EVIDENCE)]
         partially_supported = [c for c in claims if c.support_status == ClaimSupportStatus.PARTIALLY_SUPPORTED]
         unsupported_ids = [c.claim_id for c in unsupported]
 

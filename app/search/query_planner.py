@@ -11,7 +11,6 @@ from pydantic import BaseModel, Field
 from app.core.config import get_settings
 from app.core.logging import logger
 from app.models.domain import SearchPlan
-from app.services.llm_service import generate_structured_output
 
 # Common English stop words to ignore during concept extraction
 STOP_WORDS = {
@@ -19,8 +18,41 @@ STOP_WORDS = {
     "are", "was", "were", "with", "as", "by", "from", "how", "what", "which",
     "that", "this", "these", "those", "effect", "impact", "study", "analysis",
     "research", "paper", "papers", "about", "can", "could", "would", "should",
-    "does", "do", "i", "we", "you", "they", "me", "my", "our", "their"
+    "evidence", "supports", "support", "effectiveness", "effective", "comparison", "compare", "versus", "vs", "over", "performance", "using", "does", "do", "i", "we", "you", "they", "me", "my", "our", "their"
 }
+
+
+def topical_terms(text: str) -> List[str]:
+    """Ordered topical tokens; preserve acronyms and normalize simple plurals."""
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return list(dict.fromkeys(w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+                              for w in words if len(w) >= 2 and w not in STOP_WORDS))
+
+
+def has_scope_phrase(text: str, scope: List[str]) -> bool:
+    """Require contiguous normalized scope terms rather than scattered mentions."""
+    if not scope:
+        return True
+    tokens = [w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+              for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP_WORDS]
+    return any(tokens[i:i + len(scope)] == scope for i in range(len(tokens)))
+
+
+def comparison_anchors(query: str) -> List[str]:
+    """Extract the distinctive leading term on each side of an explicit comparison."""
+    parts = re.split(r"\b(?:versus|vs\.?|over|compared (?:with|to)|against)\b", query, maxsplit=1, flags=re.I)
+    if len(parts) != 2:
+        return []
+    left = topical_terms(parts[0])
+    right = topical_terms(re.split(r"\b(?:in|for|within)\b", parts[1], maxsplit=1, flags=re.I)[0])
+    return [left[0], right[0]] if left and right and left[0] != right[0] else []
+
+
+def scope_terms(query: str) -> List[str]:
+    """Identify an explicit short application scope (e.g. in machine translation)."""
+    match = re.search(r"\b(?:in|for|within)\s+([^,.?!;]+)[?.!]*$", query, re.I)
+    terms = topical_terms(match.group(1)) if match else []
+    return terms if 1 <= len(terms) <= 4 else []
 
 
 class LLMQueryPlanOutput(BaseModel):
@@ -34,7 +66,7 @@ class LLMQueryPlanOutput(BaseModel):
 class QueryPlanner:
     """
     Produces a single canonical SearchPlan for incoming research topics.
-    Uses structured LLM generation with a deterministic academic fallback.
+    Uses deterministic topic extraction to avoid query drift and model latency.
     """
 
     def __init__(self):
@@ -48,40 +80,21 @@ class QueryPlanner:
 
     def extract_heuristic_concepts(self, query: str) -> List[str]:
         """Deterministic fallback extraction of key academic concepts."""
-        tokens = [
-            t.strip(".,;:?!'\"()[]{}")
-            for t in query.split()
-            if len(t) > 2 and t.lower() not in STOP_WORDS
-        ]
-        # Preserve multi-word combinations if available
-        concepts = []
-        for i in range(len(tokens)):
-            if tokens[i].lower() not in [c.lower() for c in concepts]:
-                concepts.append(tokens[i])
-        return concepts[:6]
+        return topical_terms(query)
 
     def create_fallback_plan(self, query: str) -> SearchPlan:
-        """Deterministic plan created without calling an external LLM."""
         normalized = self.normalize_query(query)
         concepts = self.extract_heuristic_concepts(query)
-
-        # Primary query from key concepts
-        primary = " ".join(concepts[:5]) if concepts else normalized
-        if not primary:
-            primary = "scientific research"
-
-        # Alternative query variants
+        scope = scope_terms(query)
+        ordered = scope + [c for c in concepts if c not in scope]
+        primary = " ".join(ordered) or normalized or "scientific research"
         alternatives = []
-        if len(concepts) >= 2:
-            alternatives.append(f"{concepts[0]} {concepts[1]} methodology")
-        if len(concepts) >= 3:
-            alternatives.append(f"{concepts[1]} {concepts[2]} survey")
-        elif len(concepts) == 1:
-            alternatives.append(f"{concepts[0]} overview")
-
-        # Cap alternative queries according to configuration
-        max_variants = max(1, self.settings.MAX_SEARCH_VARIANTS)
-        alternatives = alternatives[:max_variants]
+        # Relax only non-scope terms. Keep the application and at least one method.
+        if len(ordered) > len(scope) + 1:
+            anchors = comparison_anchors(query)
+            relaxed = list(dict.fromkeys(scope + anchors)) if anchors else ordered[:max(len(scope) + 1, 3)]
+            alternatives.append(" ".join(relaxed))
+        alternatives = [q for q in alternatives if q != primary][:self.settings.MAX_SEARCH_VARIANTS]
 
         return SearchPlan(
             original_query=query,
@@ -96,57 +109,6 @@ class QueryPlanner:
 
     def plan(self, query: str) -> SearchPlan:
         """
-        Generates canonical SearchPlan using structured LLM if available,
-        falling back gracefully to deterministic heuristics.
+        Generates a canonical deterministic search plan.
         """
-        trimmed = query.strip()
-        if not trimmed:
-            return self.create_fallback_plan("empty query")
-
-        normalized = self.normalize_query(trimmed)
-
-        # Attempt structured LLM query planning
-        prompt = f"""You are a scientific literature retrieval specialist.
-Analyze the following user research query and generate a structured academic search plan.
-
-User Query: "{trimmed}"
-
-Instructions:
-1. primary_query: Formulate an optimized scholarly search query (under 10 words, focusing on domain-specific technical terminology).
-2. alternative_queries: Provide up to {self.settings.MAX_SEARCH_VARIANTS} alternative academic queries using formal synonyms or related sub-aspects.
-3. key_concepts: Extract 3-6 specific academic entities, methods, or phenomena.
-4. intent: Describe the research intent (e.g., 'empirical_evaluation', 'survey_review', 'mechanistic_analysis').
-"""
-        try:
-            llm_result: Optional[LLMQueryPlanOutput] = generate_structured_output(
-                prompt=prompt,
-                schema=LLMQueryPlanOutput,
-                system_instruction="You are an expert scientific search planner. Produce strict academic search plans."
-            )
-            if llm_result and llm_result.primary_query:
-                # Cap alternative variants
-                max_vars = self.settings.MAX_SEARCH_VARIANTS
-                alt_queries = [
-                    q.strip() for q in llm_result.alternative_queries
-                    if q.strip() and q.strip().lower() != llm_result.primary_query.strip().lower()
-                ][:max_vars]
-
-                plan = SearchPlan(
-                    original_query=trimmed,
-                    normalized_query=normalized,
-                    primary_query=llm_result.primary_query.strip(),
-                    alternative_queries=alt_queries,
-                    key_concepts=[c.strip() for c in llm_result.key_concepts if c.strip()],
-                    intent=llm_result.intent or "scholarly_literature_review",
-                    retrieval_strategy="hybrid_academic",
-                    filters={}
-                )
-                logger.info(f"QueryPlanner generated plan for '{trimmed[:40]}...' (primary: '{plan.primary_query}')")
-                return plan
-        except Exception as e:
-            logger.warning(f"Structured LLM query planning failed ({e}); using deterministic fallback")
-
-        # Fallback plan
-        fallback = self.create_fallback_plan(trimmed)
-        logger.info(f"QueryPlanner generated heuristic fallback plan for '{trimmed[:40]}...'")
-        return fallback
+        return self.create_fallback_plan(query.strip())
