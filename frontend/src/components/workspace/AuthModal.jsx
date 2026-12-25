@@ -47,7 +47,7 @@ export default function AuthModal({ isOpen, onClose, onAuthSuccess }) {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-[#0f172a] border border-slate-700 rounded-xl shadow-2xl p-6 sm:p-8 space-y-6"
+        className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-6 sm:p-8 space-y-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">

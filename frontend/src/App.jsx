@@ -306,7 +306,7 @@ export default function App() {
     : researchData?.sufficiency_evaluation?.status || researchData?.execution_status || jobStatus || 'idle';
 
   return (
-    <div className="min-h-screen bg-[#0b0f17] text-slate-200 p-4 sm:p-6 md:p-8 font-sans selection:bg-indigo-500/30">
+    <div className="min-h-screen bg-[#090909] text-slate-200 p-4 sm:p-6 md:p-8 font-sans selection:bg-indigo-500/30">
       <div className="max-w-[1500px] mx-auto space-y-5">
         {/* Workspace Top Header & Query Input */}
         <WorkspaceHeader
