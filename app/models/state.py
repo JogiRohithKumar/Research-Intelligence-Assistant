@@ -64,6 +64,7 @@ class ResearchState(TypedDict):
     # Pipeline Artifacts
     supervisor: Optional[Dict[str, Any]]
     search_plan: Optional[Dict[str, Any]]
+    retrieval_telemetry: Optional[Dict[str, Any]]
     papers: List[Dict[str, Any]]
     retrieved_documents: List[Dict[str, Any]]
     evidence_registry: List[Dict[str, Any]]

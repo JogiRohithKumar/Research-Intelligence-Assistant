@@ -42,7 +42,11 @@ def run(base, token, query):
                     output.update({"papers": len(data.get("papers", [])), "evidence": len(data.get("evidence_registry", [])),
                                    "claims": len(data.get("claims", [])), "grounding": data.get("grounding_status"),
                                    "findings": len(data.get("cross_paper_findings", []) or []),
+                                   "supported_claims": sum(c.get("support_status") == "SUPPORTED" for c in data.get("claims", [])),
+                                   "retrieval": (data.get("retrieval_telemetry") or {}).get("retrieval_status"),
                                    "sufficiency": data.get("sufficiency_evaluation")})
+                output["grounded_result"] = (output.get("papers", 0) > 0 and output.get("evidence", 0) > 0
+                                             and output.get("supported_claims", 0) > 0)
                 return output
             time.sleep(4)
         return {"job_id": jid, "status": "CLIENT_TIMEOUT", "client_observed_seconds": round(time.monotonic()-started, 3)}
@@ -62,6 +66,7 @@ def main():
     token = os.getenv("RIA_TOKEN")
     if not token:
         parser.error("Set RIA_TOKEN to an existing test-account JWT. Never commit it.")
+    batch_started = time.monotonic()
     with ThreadPoolExecutor(max_workers=len(args.query)) as pool:
         futures = [pool.submit(run, args.base_url.rstrip("/"), token, q) for q in args.query]
         results = []
@@ -71,8 +76,14 @@ def main():
             except requests.RequestException as exc:
                 results.append({"status": "HTTP_OR_TRANSPORT_ERROR", "error_type": type(exc).__name__,
                                 "http_status": exc.response.status_code if exc.response is not None else None})
-    print(json.dumps({"workload": "controlled synthetic queries through the live API", "jobs": results}, indent=2))
-    return 0 if all(r["status"] == "COMPLETED" for r in results) else 1
+    elapsed = time.monotonic() - batch_started
+    grounded = sum(bool(r.get("grounded_result")) for r in results)
+    print(json.dumps({"workload": "controlled synthetic queries through the live API; not real users",
+                      "elapsed_seconds": round(elapsed, 3), "jobs": results,
+                      "grounded_result_count": grounded,
+                      "grounded_jobs_per_minute": round(60 * grounded / elapsed, 3),
+                      "note": "Grounding is an automated indicator, not independent accuracy validation."}, indent=2))
+    return 0 if grounded == len(results) else 1
 
 
 if __name__ == "__main__":

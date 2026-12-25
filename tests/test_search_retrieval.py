@@ -51,7 +51,6 @@ class TestSearchAndRetrievalEngine(unittest.TestCase):
         self.planner = QueryPlanner()
         self.deduplicator = Deduplicator()
         self.ranker = QueryRanker()
-        ArxivSearchProvider._cache.clear()
 
     # =========================================================================
     # 1. QUERY PLANNING TESTS
@@ -184,7 +183,7 @@ class TestSearchAndRetrievalEngine(unittest.TestCase):
         self.assertEqual(paper.year, 2023)
 
     def test_malformed_xml_handling(self):
-        """Verify invalid XML response returns empty list gracefully."""
+        """Verify invalid XML is distinguishable from a successful empty result."""
         provider = ArxivSearchProvider()
         # Mock requests.get returning broken XML
         with patch("requests.get") as mock_get:
@@ -193,8 +192,9 @@ class TestSearchAndRetrievalEngine(unittest.TestCase):
             mock_resp.raise_for_status = MagicMock()
             mock_get.return_value = mock_resp
 
-            results = provider.search("machine learning")
-            self.assertEqual(results, [])
+            from app.search.resilience import ProviderError
+            with self.assertRaises(ProviderError):
+                provider.search("machine learning")
 
     # =========================================================================
     # 3. DEDUPLICATION TESTS

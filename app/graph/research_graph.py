@@ -183,9 +183,10 @@ def search_node(state: ResearchState) -> Dict[str, Any]:
     return {
         "papers": cumulative_papers,
         "search_plan": plan_dict,
+        "retrieval_telemetry": telemetry,
         "agent_logs": [{
             "agent": "search",
-            "status": "success",
+            "status": "success" if new_candidate_papers else "warning",
             "message": (
                 f"Retrieved {len(new_candidate_papers)} papers ({len(new_unique)} new, cumulative={len(cumulative_papers)}) "
                 f"(variants={telemetry.get('variants_executed', 1)}, "
@@ -683,9 +684,14 @@ def report_node(state: ResearchState) -> Dict[str, Any]:
     loop_state = state.get("loop_state")
 
     if not state.get("papers"):
+        retrieval_status = (state.get("retrieval_telemetry") or {}).get("retrieval_status")
+        if retrieval_status in {"provider_failure", "incomplete_search"}:
+            message = "Scholarly retrieval was interrupted by provider errors; literature coverage could not be established. Please retry later."
+            return {"report": message, "grounded_summary": message, "execution_status": "failed",
+                    "grounding_status": "UNGROUNDED", "consensus_synthesis": {"consensus_status": "INSUFFICIENT_EVIDENCE", "synthesis_statement": message, "evidence_strength": {"rating": "INSUFFICIENT", "rationale": message}}, "sufficiency_evaluation": {"status": "INSUFFICIENT", "rationale": message}}
         message = "Insufficient relevant literature was retrieved. No conclusion can be established."
         return {"report": message, "grounded_summary": message, "execution_status": "completed",
-                "grounding_status": "UNGROUNDED", "sufficiency_evaluation": {"status": "INSUFFICIENT", "rationale": message}}
+                "grounding_status": "UNGROUNDED", "consensus_synthesis": {"consensus_status": "INSUFFICIENT_EVIDENCE", "synthesis_statement": message, "evidence_strength": {"rating": "INSUFFICIENT", "rationale": message}}, "sufficiency_evaluation": {"status": "INSUFFICIENT", "rationale": message}}
 
     final_sufficiency = state.get("sufficiency_evaluation") or {}
     if not any(c.get("support_status") == "SUPPORTED" for c in claims):

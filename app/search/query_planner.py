@@ -18,7 +18,7 @@ STOP_WORDS = {
     "are", "was", "were", "with", "as", "by", "from", "how", "what", "which",
     "that", "this", "these", "those", "effect", "impact", "study", "analysis",
     "research", "paper", "papers", "about", "can", "could", "would", "should",
-    "evidence", "supports", "support", "effectiveness", "effective", "comparison", "compare", "versus", "vs", "over", "performance", "using", "does", "do", "i", "we", "you", "they", "me", "my", "our", "their"
+    "evidence", "supports", "support", "effectiveness", "effective", "comparison", "compare", "versus", "vs", "over", "performance", "using", "does", "do", "i", "we", "you", "they", "me", "my", "our", "their", "consistently", "guarantee", "increasing", "improved", "reduced", "empirical", "findings", "finding", "results", "result", "methodological", "limitations", "limitation", "contradictory", "benchmark", "outperform"
 }
 
 
@@ -87,14 +87,24 @@ class QueryPlanner:
         concepts = self.extract_heuristic_concepts(query)
         scope = scope_terms(query)
         ordered = scope + [c for c in concepts if c not in scope]
-        primary = " ".join(ordered) or normalized or "scientific research"
+        # Retain scope and comparison anchors; split compound questions into
+        # short topic-specific variants rather than AND-ing every instruction.
+        anchors = comparison_anchors(query)
+        search_terms = [c for c in ordered if c not in {"larger", "smaller", "large", "small", "task", "parameter", "count"}]
+        core = list(dict.fromkeys(scope + anchors + search_terms[:3]))
+        primary = " ".join(core[:4]) or normalized or "scientific research"
         alternatives = []
-        # Relax only non-scope terms. Keep the application and at least one method.
-        if len(ordered) > len(scope) + 1:
-            anchors = comparison_anchors(query)
-            relaxed = list(dict.fromkeys(scope + anchors)) if anchors else ordered[:max(len(scope) + 1, 3)]
-            alternatives.append(" ".join(relaxed))
-        alternatives = [q for q in alternatives if q != primary][:self.settings.MAX_SEARCH_VARIANTS]
+        tails = [c for c in search_terms if c not in core]
+        if tails:
+            subject = list(dict.fromkeys(scope + anchors + search_terms[:2]))
+            # Favor the second clause of a compound question, preserving subject.
+            clauses = re.split(r"\band (?:does|do|is|are|can|will)\b|[?;]", query, flags=re.I)
+            facet = topical_terms(clauses[1]) if len(clauses) > 1 else tails
+            facet = [c for c in facet if c not in subject and c not in {"parameter", "count"}] or tails
+            alt = " ".join(list(dict.fromkeys(subject + facet))[:max(5, len(subject) + 2)])
+            if alt != primary:
+                alternatives.append(alt)
+        alternatives = alternatives[:self.settings.MAX_SEARCH_VARIANTS]
 
         return SearchPlan(
             original_query=query,

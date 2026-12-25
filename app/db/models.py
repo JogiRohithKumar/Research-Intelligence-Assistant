@@ -158,3 +158,11 @@ class RevokedToken(Base):
     user_id = Column(String(36), index=True, nullable=True)
     revoked_at = Column(DateTime, default=utc_now, nullable=False)
     expires_at = Column(DateTime, nullable=True)
+
+
+class ScholarlySearchCache(Base):
+    """Public scholarly metadata only; no session or user evidence."""
+    __tablename__ = "scholarly_search_cache"
+    cache_key = Column(String(64), primary_key=True)
+    payload = Column(Text, nullable=False)
+    expires_at = Column(Float, index=True, nullable=False)
