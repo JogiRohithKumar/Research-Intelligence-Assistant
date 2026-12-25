@@ -38,6 +38,10 @@ from app.services.llm_service import research_provider_budget
 settings = get_settings()
 
 
+class ScholarlyRetrievalUnavailable(RuntimeError):
+    pass
+
+
 class JobManager:
     """Thread-safe background research job orchestrator."""
 
@@ -322,6 +326,8 @@ class JobManager:
                 db.rollback()
                 return {"status": "not_running", "job_id": job_id}
 
+            if (result.get("retrieval_telemetry") or {}).get("retrieval_status") in {"provider_failure", "incomplete_search"} and not result.get("papers"):
+                raise ScholarlyRetrievalUnavailable("Scholarly retrieval is temporarily unavailable.")
             if result.get("execution_status") != "completed" or not result.get("report"):
                 raise RuntimeError("Research pipeline stopped before producing a report.")
 
@@ -424,8 +430,10 @@ class JobManager:
                 if job:
                     job.status = "FAILED"
                     job.completed_at = utc_now()
-                    job.error_message = "Research execution failed before a complete report was available."
-                    job.error_code = "execution_error"
+                    job.error_message = ("Scholarly providers are temporarily unavailable. Please retry later."
+                                         if isinstance(err, ScholarlyRetrievalUnavailable) else
+                                         "Research execution failed before a complete report was available.")
+                    job.error_code = "retrieval_unavailable" if isinstance(err, ScholarlyRetrievalUnavailable) else "execution_error"
                     job.duration_seconds = duration
 
                 session = db.query(ResearchSession).filter(ResearchSession.id == session_id).first()
@@ -442,8 +450,8 @@ class JobManager:
             job_event_bus.publish_sync(job_id, "research_failed", {
                 "job_id": job_id,
                 "session_id": session_id,
-                "error": "Research execution encountered an unrecoverable failure",
-                "error_code": "execution_error"
+                "error": "Scholarly providers are temporarily unavailable. Please retry later." if isinstance(err, ScholarlyRetrievalUnavailable) else "Research execution encountered an unrecoverable failure",
+                "error_code": "retrieval_unavailable" if isinstance(err, ScholarlyRetrievalUnavailable) else "execution_error"
             })
             raise err
 

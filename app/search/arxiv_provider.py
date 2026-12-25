@@ -4,18 +4,14 @@ Communicates with arXiv API, parses Atom XML, and normalizes into NormalizedPape
 """
 
 import re
-from collections import OrderedDict
-import threading
-import time
-import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
-import requests
 
 from app.core.config import get_settings
 from app.core.logging import logger
 from app.models.domain import NormalizedPaper
 from app.search.base import SearchProvider
+from app.search.resilience import ARXIV_GATE, ProviderError
 from app.search.query_planner import topical_terms
 
 
@@ -25,11 +21,6 @@ class ArxivSearchProvider(SearchProvider):
     Handles XML parsing, metadata extraction, rate limits, and timeouts.
     """
 
-    _request_lock = threading.Lock()
-    _last_request = 0.0
-    _cache = OrderedDict()
-    _cache_ttl = 600
-    _cache_size = 128
     BASE_URL = "https://export.arxiv.org/api/query"
     NAMESPACES = {
         "atom": "http://www.w3.org/2005/Atom",
@@ -48,7 +39,7 @@ class ArxivSearchProvider(SearchProvider):
 
     def _extract_arxiv_id(self, raw_id: str) -> str:
         """Extracts the canonical arXiv identifier from an ID URL."""
-        match = re.search(r"arxiv\.org/abs/([^/v]+)(v\d+)?", raw_id)
+        match = re.search(r"arxiv\.org/abs/((?:[a-zA-Z.-]+/)?[0-9.]+)(?:v\d+)?$", raw_id)
         if match:
             return match.group(1).strip()
         # Fallback for older format (e.g. math/0501234)
@@ -156,10 +147,11 @@ class ArxivSearchProvider(SearchProvider):
             return []
 
         # Keep all supplied application terms; use proper URL parameter encoding.
-        safe_tokens = topical_terms(trimmed)[:8]
+        safe_tokens = topical_terms(trimmed)[:5]
         if not safe_tokens:
             return []
-        search_query = " AND ".join(f"(ti:{t} OR abs:{t})" for t in safe_tokens)
+        clauses = [f"(ti:{t} OR abs:{t})" for t in safe_tokens]
+        search_query = " AND ".join(clauses) if len(clauses) <= 4 else " AND ".join(clauses[:2] + ["(" + " OR ".join(clauses[2:]) + ")"])
         max_results = min(limit, self.settings.MAX_RESULTS_PER_PROVIDER)
         params = {"search_query": search_query, "start": 0, "max_results": max_results,
                   "sortBy": "relevance", "sortOrder": "descending"}
@@ -168,33 +160,14 @@ class ArxivSearchProvider(SearchProvider):
             "User-Agent": f"ResearchIntelligenceAssistant/{self.settings.APP_VERSION}"
         }
 
+        response = ARXIV_GATE.request(self.BASE_URL, params=params, headers=headers,
+                                      timeout=self.settings.SEARCH_TIMEOUT_SECONDS)
         try:
-            with self._request_lock:
-                cache_key = (search_query, max_results)
-                cached = self._cache.get(cache_key)
-                if cached and time.monotonic() - cached[0] < self._cache_ttl:
-                    self._cache.move_to_end(cache_key)
-                    return [paper.model_copy(deep=True) for paper in cached[1]]
-                wait = 3.0 - (time.monotonic() - type(self)._last_request)
-                if wait > 0:
-                    time.sleep(wait)
-                type(self)._last_request = time.monotonic()
-                response = requests.get(self.BASE_URL, params=params, headers=headers,
-                                        timeout=self.settings.SEARCH_TIMEOUT_SECONDS)
-            response.raise_for_status()
             root = ET.fromstring(response.content)
-        except requests.Timeout:
-            logger.warning(f"ArXiv provider timed out after {self.settings.SEARCH_TIMEOUT_SECONDS}s for query '{trimmed}'")
-            return []
-        except requests.RequestException as re_err:
-            logger.warning(f"ArXiv provider HTTP/network error for query '{trimmed}': {re_err}")
-            return []
-        except ET.ParseError as pe_err:
-            logger.warning(f"ArXiv provider returned invalid XML for query '{trimmed}': {pe_err}")
-            return []
-        except Exception as err:
-            logger.error(f"Unexpected error in ArXiv search for query '{trimmed}': {err}")
-            return []
+            if root.tag != "{http://www.w3.org/2005/Atom}feed":
+                raise ProviderError("invalid_arxiv_feed")
+        except ET.ParseError:
+            raise ProviderError("invalid_arxiv_xml") from None
 
         papers: List[NormalizedPaper] = []
         for entry in root.findall("atom:entry", self.NAMESPACES):
@@ -202,11 +175,5 @@ class ArxivSearchProvider(SearchProvider):
             if paper is not None:
                 papers.append(paper)
 
-        if papers:
-            with self._request_lock:
-                self._cache[cache_key] = (time.monotonic(), [paper.model_copy(deep=True) for paper in papers])
-                self._cache.move_to_end(cache_key)
-                while len(self._cache) > self._cache_size:
-                    self._cache.popitem(last=False)
         logger.info(f"ArXivProvider retrieved {len(papers)} papers for query: '{trimmed}'")
         return papers

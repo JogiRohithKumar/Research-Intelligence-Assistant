@@ -34,6 +34,6 @@ class SearchProvider(ABC):
     ) -> List[NormalizedPaper]:
         """
         Executes search against scholarly source and returns normalized papers.
-        Must handle errors internally and return empty list on failure.
+        Return an empty list only for a successful empty search; raise on source failure.
         """
         pass

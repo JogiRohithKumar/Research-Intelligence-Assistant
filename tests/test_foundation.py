@@ -130,7 +130,7 @@ class TestFoundationArchitecture(unittest.TestCase):
 
     def test_fastapi_routes_and_health(self):
         """Verify FastAPI mounts core endpoints."""
-        route_paths = [route.path for route in app.routes]
+        route_paths = list(app.openapi()["paths"])
         self.assertIn("/research", route_paths)
         self.assertIn("/stream", route_paths)
         self.assertIn("/health", route_paths)

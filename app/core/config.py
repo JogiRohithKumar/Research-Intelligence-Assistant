@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
     LLM_TEMPERATURE: float = 0.2
     LLM_MAX_OUTPUT_TOKENS: int = 4096
+    GEMINI_REQUESTS_PER_MINUTE: int = Field(default=10, ge=1, le=60)
 
     # Storage Paths (resolved absolutely from BASE_DIR)
     DATA_DIR: Path = Field(default_factory=lambda: BASE_DIR / "app" / "db")
@@ -82,6 +83,9 @@ class Settings(BaseSettings):
     CORS_ORIGIN_REGEX: Optional[str] = r"https://multi-agent-research-assistant-.*\.vercel\.app"
 
     # Search & Retrieval Configuration (Stage 2)
+    SEMANTIC_SCHOLAR_API_KEY: Optional[str] = None
+    SCHOLARLY_CONTACT_EMAIL: Optional[str] = None
+    SCHOLARLY_CACHE_TTL_SECONDS: int = Field(default=3600, ge=60, le=86400)
     MAX_SEARCH_VARIANTS: int = 1
     MAX_RESULTS_PER_PROVIDER: int = 15
     MAX_TOTAL_CANDIDATES: int = 30

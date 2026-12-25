@@ -84,6 +84,14 @@ class QueryRanker:
             paper.relevance_score = 0.0
             paper.ranking_explanation = "rejected: one side of the requested comparison is missing"
             return 0.0
+        if len(query_tokens) >= 7 and not scope and not anchors:
+            meaningful = [t for t in query_tokens if t not in {"larger", "smaller", "large", "small", "task", "parameter", "count"}]
+            subject = set(meaningful[:2])
+            focus = set(meaningful[2:])
+            if not subject.issubset(matched) or not (matched & focus):
+                paper.ranking_explanation = "rejected: query subject or empirical facet missing"
+                paper.relevance_score = 0.0
+                return 0.0
         methods = set(query_tokens) - scope
         if (not scope.issubset(matched) or
                 (methods and not (matched & methods)) or

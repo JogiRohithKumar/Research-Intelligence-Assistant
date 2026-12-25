@@ -26,6 +26,8 @@ T = TypeVar("T", bound=BaseModel)
 
 _clients = local()
 _circuit_lock = Lock()
+_llm_request_lock = Lock()
+_next_llm_request = 0.0
 _cooldowns = {}
 _job_budget = ContextVar("llm_job_budget", default=None)
 
@@ -48,6 +50,33 @@ def _consume_budget():
         if budget["remaining"] <= 0 or time.monotonic() >= budget["deadline"]:
             raise LLMGenerationError("Research provider budget exhausted.")
         budget["remaining"] -= 1
+
+
+@contextmanager
+def _llm_admission(model):
+    """Serialize actual SDK calls across worker threads and pace request starts."""
+    global _next_llm_request
+    settings = get_settings()
+    budget = _job_budget.get()
+    remaining = min(20.0, max(0.0, budget["deadline"] - time.monotonic())) if budget else 20.0
+    if not _llm_request_lock.acquire(timeout=remaining):
+        raise LLMGenerationError("Model provider admission busy; retry later.")
+    try:
+        _check_circuit(model)
+        wait = max(0.0, _next_llm_request - time.monotonic())
+        if budget and time.monotonic() + wait >= budget["deadline"]:
+            raise LLMGenerationError("Research provider budget exhausted.")
+        time.sleep(wait)
+        _consume_budget()
+        _next_llm_request = time.monotonic() + 60.0 / settings.GEMINI_REQUESTS_PER_MINUTE
+        try:
+            yield
+        except Exception as err:
+            if _record_provider_failure(model, err):
+                raise LLMGenerationError("Model provider temporarily unavailable; retry later.") from err
+            raise
+    finally:
+        _llm_request_lock.release()
 
 
 def _check_circuit(model):
@@ -163,12 +192,12 @@ def generate_structured_output(
             if system_instruction:
                 config.system_instruction = system_instruction
 
-            _consume_budget()
-            response = client.models.generate_content(
-                model=target_model,
-                contents=current_prompt,
-                config=config,
-            )
+            with _llm_admission(target_model):
+                response = client.models.generate_content(
+                    model=target_model,
+                    contents=current_prompt,
+                    config=config,
+                )
 
             raw_text = response.text or ""
             if not raw_text.strip():
@@ -241,14 +270,13 @@ def generate_text(
         config.system_instruction = system_instruction
 
     try:
-        _consume_budget()
-        response = client.models.generate_content(
-            model=target_model,
-            contents=prompt,
-            config=config,
-        )
+        with _llm_admission(target_model):
+            response = client.models.generate_content(
+                model=target_model,
+                contents=prompt,
+                config=config,
+            )
         return (response.text or "").strip()
     except Exception as e:
-        _record_provider_failure(target_model, e)
         logger.error("Text generation failed (%s)", type(e).__name__)
         raise LLMGenerationError("Model text generation failed.") from None
